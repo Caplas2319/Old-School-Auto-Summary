@@ -1,4 +1,4 @@
-// 总结助手 v0.4.0
+// 总结助手 v0.4.2
 // 达到阈值提醒 → 生成总结（优先酒馆助手 generateRaw）→ 可编辑弹窗 → 确认后写入世界书（复制模板条目）→ 隐藏已总结楼层
 
 const MODULE = 'summary_helper';
@@ -20,6 +20,8 @@ const DEFAULTS = Object.freeze({
     apiKey: '',
     apiSource: 'openai',
     apiModel: '',
+    apiProfileId: '', // 额外 API 下选的“连接配置”id；空则用下面手动填的
+    apiMaxTokens: 4096, // 额外 API（连接配置或手动）的最大输出 token
 });
 
 const API_SOURCES = ['openai', 'claude', 'openrouter', 'makersuite', 'vertexai', 'azure_openai', 'custom', 'deepseek', 'xai'];
@@ -130,10 +132,41 @@ async function callNativeRaw(prompt, systemPrompt) {
     return await second();
 }
 
+// 酒馆「连接配置」（Connection Manager 扩展）里保存的配置列表
+function getProfiles() {
+    const list = SillyTavern.getContext().extensionSettings?.connectionManager?.profiles;
+    return Array.isArray(list) ? list : [];
+}
+
+function getMaxTokens() {
+    const v = getSettings().apiMaxTokens;
+    return Number.isFinite(v) && v > 0 ? v : DEFAULTS.apiMaxTokens;
+}
+
+// 用连接配置生成（地址、Key、模型都沿用配置里的）
+async function callProfile(profileId, transcript, systemPrompt, signal) {
+    const svc = SillyTavern.getContext().ConnectionManagerRequestService;
+    if (!svc?.sendRequest) throw new Error('没找到酒馆的连接配置请求服务（需要启用 Connection Manager 扩展）');
+    if (!getProfiles().some((p) => p.id === profileId)) throw new Error('所选的连接配置已不存在，请重新选择');
+    const result = await svc.sendRequest(
+        profileId,
+        [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: transcript },
+        ],
+        getMaxTokens(),
+        { signal },
+    );
+    return typeof result === 'string' ? result : (result?.content ?? '');
+}
+
 // 优先用酒馆助手的 generateRaw（可自定义提示词顺序、可取消）；没有酒馆助手时退回原生
-async function callRaw(transcript, systemPrompt, generationId) {
+async function callRaw(transcript, systemPrompt, generationId, signal) {
     const th = getTH();
     const s = getSettings();
+    if (s.apiMode === 'custom' && s.apiProfileId) {
+        return await callProfile(s.apiProfileId, transcript, systemPrompt, signal);
+    }
     if (s.apiMode === 'custom') {
         if (!th) throw new Error('额外 API 需要酒馆助手，当前没检测到');
         if (!s.apiUrl.trim() || !s.apiModel.trim()) throw new Error('额外 API 还没填完整（需要地址和模型）');
@@ -153,6 +186,7 @@ async function callRaw(transcript, systemPrompt, generationId) {
                 key: s.apiKey.trim(),
                 model: s.apiModel.trim(),
                 source: s.apiSource,
+                max_tokens: getMaxTokens(),
             };
         }
         const result = await th.generateRaw(config);
@@ -194,13 +228,18 @@ async function generateSummary(range, prompt) {
     const th = getTH();
     const id = `shelper_${Date.now()}`;
     let cancelled = false;
+    const ac = new AbortController();
+    const st = getSettings();
+    const viaProfile = st.apiMode === 'custom' && !!st.apiProfileId;
+    const canCancel = viaProfile || (th && typeof th.stopGenerationById === 'function');
     const busy = showBusy(
         '正在生成总结…',
-        th && typeof th.stopGenerationById === 'function'
+        canCancel
             ? () => {
                   cancelled = true;
+                  ac.abort();
                   try {
-                      th.stopGenerationById(id);
+                      th?.stopGenerationById?.(id);
                   } catch (err) {
                       console.warn('[总结助手] 取消失败', err);
                   }
@@ -208,7 +247,7 @@ async function generateSummary(range, prompt) {
             : null,
     );
     try {
-        const out = String((await callRaw(transcript, prompt, id)) ?? '').trim();
+        const out = String((await callRaw(transcript, prompt, id, ac.signal)) ?? '').trim();
         if (cancelled) return null;
         if (!out) throw new Error('模型返回了空内容');
         return out;
@@ -559,7 +598,7 @@ async function refreshStatus() {
                 (meta.draft ? '；有未完成的草稿' : '') +
                 `；酒馆助手：${getTH() ? '已检测到' : '未检测到（用原生生成）'}` +
                 `；目标世界书：${s.worldbookName || '未选择'}` +
-                `；生成用：${s.apiMode === 'custom' ? '额外 API' : '当前连接'}`,
+                `；生成用：${s.apiMode === 'custom' ? (s.apiProfileId ? '连接配置' : '额外 API') : '当前连接'}`,
         );
     } catch (err) {
         console.error('[总结助手] 统计失败', err);
@@ -571,6 +610,15 @@ function fillSelect(sel, options, current) {
     sel.empty();
     for (const [value, label] of options) sel.append($('<option>').val(value).text(label));
     sel.val(current);
+}
+
+// 连接配置下拉
+function loadProfiles() {
+    const s = getSettings();
+    const profiles = getProfiles();
+    const options = [['', profiles.length ? '（手动填写下面的）' : '（没找到连接配置，手动填写）'], ...profiles.map((p) => [p.id, p.name || p.id])];
+    if (s.apiProfileId && !profiles.some((p) => p.id === s.apiProfileId)) options.push([s.apiProfileId, '（所选配置已不存在）']);
+    fillSelect($('#shelper_profile'), options, s.apiProfileId);
 }
 
 // 世界书下拉：名单来自酒馆助手
@@ -634,6 +682,15 @@ function buildPanel() {
           </label>
           <div id="shelper_apibox" style="display:none">
             <label class="shelper-field">
+              <span>使用酒馆「API 连接配置」里保存的配置（沿用其地址、Key、模型）</span>
+              <select id="shelper_profile" class="text_pole"></select>
+            </label>
+            <label class="shelper-field">
+              <span>最大输出 token（额外 API 生成总结时使用）</span>
+              <input type="number" id="shelper_maxtokens" class="text_pole" min="256" step="256">
+            </label>
+            <div id="shelper_manual">
+            <label class="shelper-field">
               <span>API 地址</span>
               <input type="text" id="shelper_apiurl" class="text_pole" placeholder="https://.../v1">
             </label>
@@ -655,6 +712,7 @@ function buildPanel() {
             </label>
             <div class="shelper-row">
               <div id="shelper_fetchmodels" class="menu_button">拉取模型列表</div>
+            </div>
             </div>
           </div>
           <label class="shelper-field">
@@ -709,7 +767,22 @@ function buildPanel() {
         s.summaryPrompt = String($(this).val());
         saveSettings();
     });
-    const syncApiBox = () => $('#shelper_apibox').toggle(s.apiMode === 'custom');
+    const syncApiBox = () => {
+        $('#shelper_apibox').toggle(s.apiMode === 'custom');
+        $('#shelper_manual').toggle(!s.apiProfileId);
+    };
+    $('#shelper_maxtokens').val(s.apiMaxTokens).on('input', function () {
+        const v = parseInt($(this).val(), 10);
+        if (Number.isFinite(v) && v > 0) {
+            s.apiMaxTokens = v;
+            saveSettings();
+        }
+    });
+    $('#shelper_profile').on('change', function () {
+        s.apiProfileId = String($(this).val() || '');
+        saveSettings();
+        syncApiBox();
+    });
     $('#shelper_apimode').val(s.apiMode).on('change', function () {
         s.apiMode = $(this).val() === 'custom' ? 'custom' : 'current';
         saveSettings();
@@ -773,9 +846,13 @@ function buildPanel() {
         saveSettings();
     });
     $('#shelper_reload').on('click', async () => {
+        loadProfiles();
+        syncApiBox();
         loadBooks();
         await loadTemplates();
     });
+    loadProfiles();
+    syncApiBox();
     loadBooks();
     loadTemplates();
     $('#shelper_reset').on('click', () => {

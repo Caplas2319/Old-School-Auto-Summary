@@ -17,9 +17,20 @@
 
 .shelper-row {
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
     gap: 8px;
     margin: 10px 0;
+}
+
+/* 设置面板里的按钮：一行一个，文字横排（避免被压成一列竖排） */
+.shelper-row > .menu_button {
+    width: 100%;
+    box-sizing: border-box;
+    writing-mode: horizontal-tb;
+    white-space: normal;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    text-align: center;
 }
 
 .shelper-status {
