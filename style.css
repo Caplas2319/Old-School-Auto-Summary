@@ -41,26 +41,38 @@
 /* 弹窗 */
 .shelper-overlay {
     position: fixed;
-    inset: 0;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
     z-index: 20000;
     display: flex;
-    align-items: center;
-    justify-content: center;
+    padding: 12px;
+    box-sizing: border-box;
+    overflow-y: auto;
     background: rgba(0, 0, 0, 0.55);
 }
 
+/* margin:auto 居中；内容比屏幕高时从顶部开始、可滚动，不会被截掉上半部分 */
 .shelper-modal {
     display: flex;
     flex-direction: column;
-    width: min(720px, 94vw);
-    max-height: 90vh;
-    max-height: 90dvh;
+    align-items: stretch;
+    margin: auto;
+    width: 720px;
+    max-width: 100%;
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px);
     padding: 14px;
     border-radius: 10px;
     border: 1px solid var(--SmartThemeBorderColor, #888);
     background: var(--SmartThemeBlurTintColor, #222);
     color: var(--SmartThemeBodyColor, #eee);
     box-sizing: border-box;
+    writing-mode: horizontal-tb;
 }
 
 .shelper-modal-title {
@@ -110,12 +122,25 @@
     font-size: 0.9em;
 }
 
+/* 弹窗按钮：一行一个，占满宽度，文字横排 */
 .shelper-modal-buttons {
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
     gap: 8px;
-    justify-content: flex-end;
     margin-top: 10px;
+}
+
+.shelper-overlay .menu_button {
+    width: 100% !important;
+    min-width: 0 !important;
+    flex: none !important;
+    box-sizing: border-box;
+    writing-mode: horizontal-tb !important;
+    white-space: normal;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    text-align: center;
+    justify-content: center;
 }
 
 .shelper-primary {
@@ -124,8 +149,7 @@
 
 /* 生成中 */
 .shelper-busy {
-    width: min(360px, 90vw);
-    align-items: center;
+    width: 360px;
     gap: 12px;
     text-align: center;
 }

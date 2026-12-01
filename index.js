@@ -1,4 +1,4 @@
-// 总结助手 v0.4.2
+// 总结助手 v0.5.0
 // 达到阈值提醒 → 生成总结（优先酒馆助手 generateRaw）→ 可编辑弹窗 → 确认后写入世界书（复制模板条目）→ 隐藏已总结楼层
 
 const MODULE = 'summary_helper';
@@ -21,6 +21,7 @@ const DEFAULTS = Object.freeze({
     apiSource: 'openai',
     apiModel: '',
     apiProfileId: '', // 额外 API 下选的“连接配置”id；空则用下面手动填的
+    apiProfileModel: '', // 选了连接配置时覆盖其模型；空则用配置自带的
     apiMaxTokens: 4096, // 额外 API（连接配置或手动）的最大输出 token
 });
 
@@ -138,6 +139,8 @@ function getProfiles() {
     return Array.isArray(list) ? list : [];
 }
 
+let lastFetchUrl = ''; // 仅本次页面会话内记住，不保存
+
 function getMaxTokens() {
     const v = getSettings().apiMaxTokens;
     return Number.isFinite(v) && v > 0 ? v : DEFAULTS.apiMaxTokens;
@@ -146,6 +149,7 @@ function getMaxTokens() {
 // 用连接配置生成（地址、Key、模型都沿用配置里的）
 async function callProfile(profileId, transcript, systemPrompt, signal) {
     const svc = SillyTavern.getContext().ConnectionManagerRequestService;
+    const model = getSettings().apiProfileModel.trim();
     if (!svc?.sendRequest) throw new Error('没找到酒馆的连接配置请求服务（需要启用 Connection Manager 扩展）');
     if (!getProfiles().some((p) => p.id === profileId)) throw new Error('所选的连接配置已不存在，请重新选择');
     const result = await svc.sendRequest(
@@ -156,6 +160,7 @@ async function callProfile(profileId, transcript, systemPrompt, signal) {
         ],
         getMaxTokens(),
         { signal },
+        model ? { model } : undefined,
     );
     return typeof result === 'string' ? result : (result?.content ?? '');
 }
@@ -313,7 +318,7 @@ function openModal({ heading, message = '', fields = [], buttons, escapeId }) {
             wrap.appendChild(label);
             const el = document.createElement(f.type === 'input' ? 'input' : 'textarea');
             el.className = 'text_pole';
-            if (f.type === 'input') el.type = 'text';
+            if (f.type === 'input') el.type = f.password ? 'password' : 'text';
             else el.rows = f.rows || 6;
             el.value = f.value ?? '';
             wrap.appendChild(el);
@@ -598,7 +603,7 @@ async function refreshStatus() {
                 (meta.draft ? '；有未完成的草稿' : '') +
                 `；酒馆助手：${getTH() ? '已检测到' : '未检测到（用原生生成）'}` +
                 `；目标世界书：${s.worldbookName || '未选择'}` +
-                `；生成用：${s.apiMode === 'custom' ? (s.apiProfileId ? '连接配置' : '额外 API') : '当前连接'}`,
+                `；生成用：${s.apiMode === 'custom' ? (s.apiProfileId ? '连接配置' + (s.apiProfileModel ? `（模型 ${s.apiProfileModel}）` : '') : '额外 API') : '当前连接'}`,
         );
     } catch (err) {
         console.error('[总结助手] 统计失败', err);
@@ -689,6 +694,19 @@ function buildPanel() {
               <span>最大输出 token（额外 API 生成总结时使用）</span>
               <input type="number" id="shelper_maxtokens" class="text_pole" min="256" step="256">
             </label>
+            <div id="shelper_pbox">
+              <label class="shelper-field">
+                <span>模型（留空 = 用所选配置自带的模型）</span>
+                <input type="text" id="shelper_pmodel" class="text_pole">
+              </label>
+              <label class="shelper-field">
+                <span>拉取到的模型（点选即填入上面）</span>
+                <select id="shelper_pmodellist" class="text_pole"><option value="">（先点“获取模型列表”）</option></select>
+              </label>
+              <div class="shelper-row">
+                <div id="shelper_pfetch" class="menu_button">获取模型列表</div>
+              </div>
+            </div>
             <div id="shelper_manual">
             <label class="shelper-field">
               <span>API 地址</span>
@@ -770,6 +788,7 @@ function buildPanel() {
     const syncApiBox = () => {
         $('#shelper_apibox').toggle(s.apiMode === 'custom');
         $('#shelper_manual').toggle(!s.apiProfileId);
+        $('#shelper_pbox').toggle(!!s.apiProfileId);
     };
     $('#shelper_maxtokens').val(s.apiMaxTokens).on('input', function () {
         const v = parseInt($(this).val(), 10);
@@ -778,8 +797,52 @@ function buildPanel() {
             saveSettings();
         }
     });
+    $('#shelper_pmodel').val(s.apiProfileModel).on('input', function () {
+        s.apiProfileModel = String($(this).val());
+        saveSettings();
+    });
+    $('#shelper_pmodellist').on('change', function () {
+        const v = String($(this).val());
+        if (!v) return;
+        s.apiProfileModel = v;
+        $('#shelper_pmodel').val(v);
+        saveSettings();
+    });
+    $('#shelper_pfetch').on('click', async () => {
+        const getModels = getTHApi('getModelList');
+        if (!getModels) return toastr.warning('没检测到酒馆助手，无法获取模型列表', '总结助手');
+        const prof = getProfiles().find((p) => p.id === s.apiProfileId);
+        const r = await openModal({
+            heading: '获取模型列表',
+            message: '连接配置里的 Key 读不到，这里临时填一次地址和 Key，只用于这次获取，不会保存。',
+            fields: [
+                { key: 'url', label: 'API 地址', type: 'input', value: prof?.['api-url'] || lastFetchUrl },
+                { key: 'key', label: 'API Key', type: 'input', password: true, value: '' },
+            ],
+            buttons: [
+                { id: 'ok', label: '获取', primary: true },
+                { id: 'cancel', label: '取消' },
+            ],
+            escapeId: 'cancel',
+        });
+        if (r.id !== 'ok') return;
+        const url = r.values.url.trim();
+        if (!url) return toastr.warning('地址不能为空', '总结助手');
+        lastFetchUrl = url;
+        try {
+            const list = await getModels({ apiurl: url, key: r.values.key.trim() });
+            if (!Array.isArray(list) || !list.length) return toastr.warning('没有拉取到模型', '总结助手');
+            fillSelect($('#shelper_pmodellist'), [['', `（共 ${list.length} 个，点选）`], ...list.map((m) => [m, m])], '');
+            toastr.success(`拉取到 ${list.length} 个模型`, '总结助手');
+        } catch (err) {
+            console.error('[总结助手] 获取模型列表失败', err);
+            toastr.error(`获取失败：${err?.message || err}`, '总结助手');
+        }
+    });
     $('#shelper_profile').on('change', function () {
         s.apiProfileId = String($(this).val() || '');
+        s.apiProfileModel = ''; // 换配置时清掉模型覆盖，避免模型和配置对不上
+        $('#shelper_pmodel').val('');
         saveSettings();
         syncApiBox();
     });
