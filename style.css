@@ -1,0 +1,120 @@
+.shelper-field {
+    display: block;
+    margin: 10px 0;
+}
+
+.shelper-field > span {
+    display: block;
+    margin-bottom: 4px;
+}
+
+.shelper-prompt {
+    width: 100%;
+    min-height: 240px;
+    resize: vertical;
+    line-height: 1.5;
+}
+
+.shelper-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 10px 0;
+}
+
+.shelper-status {
+    opacity: 0.8;
+    font-size: 0.9em;
+}
+
+/* 弹窗 */
+.shelper-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 20000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.55);
+}
+
+.shelper-modal {
+    display: flex;
+    flex-direction: column;
+    width: min(720px, 94vw);
+    max-height: 90vh;
+    max-height: 90dvh;
+    padding: 14px;
+    border-radius: 10px;
+    border: 1px solid var(--SmartThemeBorderColor, #888);
+    background: var(--SmartThemeBlurTintColor, #222);
+    color: var(--SmartThemeBodyColor, #eee);
+    box-sizing: border-box;
+}
+
+.shelper-modal-title {
+    font-weight: bold;
+    font-size: 1.1em;
+    margin-bottom: 8px;
+}
+
+.shelper-modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+}
+
+.shelper-modal-msg {
+    white-space: pre-wrap;
+    opacity: 0.9;
+}
+
+.shelper-modal-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.shelper-modal-field.grow {
+    flex: 1;
+    min-height: 0;
+}
+
+.shelper-modal-field.grow textarea {
+    flex: 1;
+    min-height: 220px;
+}
+
+.shelper-modal-field textarea {
+    width: 100%;
+    resize: vertical;
+    line-height: 1.5;
+}
+
+.shelper-modal-label {
+    opacity: 0.8;
+    font-size: 0.9em;
+}
+
+.shelper-modal-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    justify-content: flex-end;
+    margin-top: 10px;
+}
+
+.shelper-primary {
+    font-weight: bold;
+}
+
+/* 生成中 */
+.shelper-busy {
+    width: min(360px, 90vw);
+    align-items: center;
+    gap: 12px;
+    text-align: center;
+}
