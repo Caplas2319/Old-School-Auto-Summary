@@ -153,3 +153,15 @@
     gap: 12px;
     text-align: center;
 }
+
+.shelper-modal-check {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+}
+
+.shelper-modal-check input {
+    flex: none;
+    width: auto;
+    margin: 0;
+}

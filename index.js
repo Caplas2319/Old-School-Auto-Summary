@@ -1,4 +1,4 @@
-// 总结助手 v0.5.0
+// 总结助手 v0.6.0
 // 达到阈值提醒 → 生成总结（优先酒馆助手 generateRaw）→ 可编辑弹窗 → 确认后写入世界书（复制模板条目）→ 隐藏已总结楼层
 
 const MODULE = 'summary_helper';
@@ -91,12 +91,12 @@ function computeRange(meta, keepLast) {
     return to > from ? { from, to } : null;
 }
 
-function buildTranscript(range) {
+function buildTranscript(range, includeHidden = false) {
     const chat = SillyTavern.getContext().chat || [];
     const parts = [];
     for (let i = range.from; i < range.to; i++) {
         const m = chat[i];
-        if (!m || m.is_system) continue;
+        if (!m || (m.is_system && !includeHidden)) continue;
         parts.push(`${m.name}: ${m.mes}`);
     }
     return parts.join('\n\n');
@@ -227,9 +227,12 @@ function showBusy(message, onCancel) {
 }
 
 // 返回总结文本；用户点了“取消生成”则返回 null；失败抛错
-async function generateSummary(range, prompt) {
-    const transcript = buildTranscript(range);
+async function generateSummary(range, prompt, opts = {}) {
+    let transcript = buildTranscript(range, opts.includeHidden);
     if (!transcript.trim()) throw new Error('这个范围里没有可总结的内容');
+    if (opts.prevText) {
+        transcript = `【此前的剧情总结，仅供衔接，不要重复其中的内容】\n${opts.prevText}\n\n【需要总结的对话】\n${transcript}`;
+    }
     const th = getTH();
     const id = `shelper_${Date.now()}`;
     let cancelled = false;
@@ -238,7 +241,7 @@ async function generateSummary(range, prompt) {
     const viaProfile = st.apiMode === 'custom' && !!st.apiProfileId;
     const canCancel = viaProfile || (th && typeof th.stopGenerationById === 'function');
     const busy = showBusy(
-        '正在生成总结…',
+        opts.label || '正在生成总结…',
         canCancel
             ? () => {
                   cancelled = true;
@@ -265,10 +268,10 @@ async function generateSummary(range, prompt) {
 }
 
 // 失败时让用户选择重试或取消；取消返回 null
-async function generateWithRetry(range, prompt) {
+async function generateWithRetry(range, prompt, opts = {}) {
     while (true) {
         try {
-            return await generateSummary(range, prompt);
+            return await generateSummary(range, prompt, opts);
         } catch (err) {
             console.error('[总结助手] 生成失败', err);
             const r = await openModal({
@@ -310,16 +313,36 @@ function openModal({ heading, message = '', fields = [], buttons, escapeId }) {
 
         const inputs = {};
         for (const f of fields) {
+            if (f.type === 'checkbox') {
+                const row = document.createElement('label');
+                row.className = 'shelper-modal-field shelper-modal-check';
+                const box2 = document.createElement('input');
+                box2.type = 'checkbox';
+                box2.checked = !!f.value;
+                const t = document.createElement('span');
+                t.textContent = f.label;
+                row.append(box2, t);
+                inputs[f.key] = box2;
+                body.appendChild(row);
+                continue;
+            }
             const wrap = document.createElement(f.collapsed ? 'details' : 'div');
             wrap.className = 'shelper-modal-field' + (f.grow ? ' grow' : '');
             const label = document.createElement(f.collapsed ? 'summary' : 'div');
             label.className = 'shelper-modal-label';
             label.textContent = f.label;
             wrap.appendChild(label);
-            const el = document.createElement(f.type === 'input' ? 'input' : 'textarea');
+            const el = document.createElement(f.type === 'input' ? 'input' : f.type === 'select' ? 'select' : 'textarea');
             el.className = 'text_pole';
-            if (f.type === 'input') el.type = f.password ? 'password' : 'text';
-            else el.rows = f.rows || 6;
+            if (f.type === 'input') el.type = f.password ? 'password' : f.numeric ? 'number' : 'text';
+            else if (f.type === 'select') {
+                for (const [v, l] of f.options) {
+                    const o = document.createElement('option');
+                    o.value = v;
+                    o.textContent = l;
+                    el.appendChild(o);
+                }
+            } else el.rows = f.rows || 6;
             el.value = f.value ?? '';
             wrap.appendChild(el);
             inputs[f.key] = el;
@@ -339,7 +362,7 @@ function openModal({ heading, message = '', fields = [], buttons, escapeId }) {
         const finish = (id) => {
             document.removeEventListener('keydown', onKey, true);
             const values = {};
-            for (const k of Object.keys(inputs)) values[k] = inputs[k].value;
+            for (const k of Object.keys(inputs)) values[k] = inputs[k].type === 'checkbox' ? inputs[k].checked : inputs[k].value;
             overlay.remove();
             resolve({ id, values });
         };
@@ -423,7 +446,7 @@ async function finishCommit(name, text, range, order) {
     const ctx = SillyTavern.getContext();
     const meta = getMeta();
     meta.summaries.push({ name, text, from: range.from, to: range.to, time: Date.now(), written: true, order });
-    meta.summarizedUpTo = Math.min(range.to, (ctx.chat || []).length);
+    meta.summarizedUpTo = Math.max(meta.summarizedUpTo || 0, Math.min(range.to, (ctx.chat || []).length));
     meta.draft = null;
     await saveMeta();
     toastr.success(`已写入世界书并隐藏楼层：${name}`, '总结助手');
@@ -450,6 +473,78 @@ async function commitSummary(name, text, range) {
     }
 }
 
+// 编辑 / 确认 / 重新生成的循环。batch 为空是普通流程（草稿存在 meta.draft）；
+// 批量流程传 { chunk, index, total, allowSaveAll }（文本存在 chunk 里，不产生 meta.draft）
+// 返回 { status: 'saved' | 'saveall' | 'later' | 'drop', name, text }
+async function reviewDraft({ range, name, text, prompt, opts = {}, batch = null }) {
+    const meta = getMeta();
+    const ctx = SillyTavern.getContext();
+    while (true) {
+        const buttons = [
+            { id: 'ok', label: '确认保存', primary: true },
+            ...(batch?.allowSaveAll ? [{ id: 'saveall', label: '保存这份，其余全部直接保存' }] : []),
+            { id: 'regen', label: '重新生成' },
+            { id: 'later', label: batch ? '暂停批量（保留进度）' : '稍后' },
+            { id: 'drop', label: batch ? '放弃这份并停止' : '放弃' },
+        ];
+        const r = await openModal({
+            heading: `总结 · #${range.from} – #${range.to - 1}` + (batch ? ` · 第 ${batch.index + 1}/${batch.total} 份` : ''),
+            message: '可以直接修改标题和内容，确认后保存。',
+            fields: [
+                { key: 'name', label: '标题', type: 'input', value: name },
+                { key: 'text', label: '总结内容', type: 'textarea', value: text, rows: 12, grow: true },
+                { key: 'prompt', label: '本次提示词（只影响“重新生成”）', type: 'textarea', value: prompt, rows: 6, collapsed: true },
+            ],
+            buttons,
+            escapeId: 'later',
+        });
+        name = r.values.name.trim() || name;
+        const edited = r.values.text;
+        prompt = r.values.prompt;
+
+        if (r.id === 'ok' || r.id === 'saveall') {
+            if (!edited.trim()) {
+                toastr.warning('总结内容是空的', '总结助手');
+                text = edited;
+                continue;
+            }
+            text = edited.trim();
+            if (await commitSummary(name, text, range)) return { status: r.id === 'ok' ? 'saved' : 'saveall', name, text };
+            continue; // 失败：回到编辑窗口，草稿还在
+        }
+        if (r.id === 'regen') {
+            const g = await generateWithRetry(range, prompt, opts);
+            text = g ?? edited;
+            if (batch) batch.chunk.text = text;
+            else meta.draft = { range, text, name };
+            await saveMeta();
+            continue;
+        }
+        if (r.id === 'later') {
+            if (batch) {
+                batch.chunk.text = edited;
+                if (!meta.draft?.written) meta.draft = null;
+                toastr.info('批量已暂停，再次点「批量总结」可继续', '总结助手');
+            } else {
+                meta.draft = { range, text: edited, name };
+                toastr.info('草稿已保留，下一次回复后会再提醒', '总结助手');
+            }
+            await saveMeta();
+            return { status: 'later', name, text: edited };
+        }
+        // drop
+        if (batch) {
+            batch.chunk.text = null;
+            if (!meta.draft?.written) meta.draft = null;
+        } else {
+            meta.draft = null;
+            meta.skipUntil = (ctx.chat || []).length + SKIP_FLOORS;
+        }
+        await saveMeta();
+        return { status: 'drop', name, text: edited };
+    }
+}
+
 async function startFlow() {
     if (flowActive) return;
     flowActive = true;
@@ -470,8 +565,8 @@ async function startFlow() {
             return;
         }
 
-        let prompt = s.summaryPrompt;
-        let name = meta.draft?.name ?? `总结${meta.summaries.length + 1}`;
+        const prompt = s.summaryPrompt;
+        const name = meta.draft?.name ?? `总结${meta.summaries.length + 1}`;
         let text = meta.draft?.text ?? null;
 
         if (text === null) {
@@ -480,61 +575,241 @@ async function startFlow() {
             meta.draft = { range, text, name };
             await saveMeta();
         }
-
-        while (true) {
-            const r = await openModal({
-                heading: `总结 · #${range.from} – #${range.to - 1}`,
-                message: '可以直接修改标题和内容，确认后保存。',
-                fields: [
-                    { key: 'name', label: '标题', type: 'input', value: name },
-                    { key: 'text', label: '总结内容', type: 'textarea', value: text, rows: 12, grow: true },
-                    { key: 'prompt', label: '本次提示词（只影响“重新生成”）', type: 'textarea', value: prompt, rows: 6, collapsed: true },
-                ],
-                buttons: [
-                    { id: 'ok', label: '确认保存', primary: true },
-                    { id: 'regen', label: '重新生成' },
-                    { id: 'later', label: '稍后' },
-                    { id: 'drop', label: '放弃' },
-                ],
-                escapeId: 'later',
-            });
-            name = r.values.name.trim() || name;
-            const edited = r.values.text;
-            prompt = r.values.prompt;
-
-            if (r.id === 'ok') {
-                if (!edited.trim()) {
-                    toastr.warning('总结内容是空的', '总结助手');
-                    text = edited;
-                    continue;
-                }
-                text = edited.trim();
-                if (await commitSummary(name, text, range)) break;
-                continue; // 失败：回到编辑窗口，草稿还在
-            }
-            if (r.id === 'regen') {
-                const g = await generateWithRetry(range, prompt);
-                text = g ?? edited;
-                meta.draft = { range, text, name };
-                await saveMeta();
-                continue;
-            }
-            if (r.id === 'later') {
-                meta.draft = { range, text: edited, name };
-                await saveMeta();
-                toastr.info('草稿已保留，下一次回复后会再提醒', '总结助手');
-                break;
-            }
-            if (r.id === 'drop') {
-                meta.draft = null;
-                meta.skipUntil = (ctx.chat || []).length + SKIP_FLOORS;
-                await saveMeta();
-                break;
-            }
-        }
+        await reviewDraft({ range, name, text, prompt });
     } catch (err) {
         console.error('[总结助手] 流程出错', err);
         toastr.error('总结流程出错，详情见控制台', '总结助手');
+    } finally {
+        flowActive = false;
+        refreshStatus();
+    }
+}
+
+/* ---------------- 批量总结 ---------------- */
+
+// 把 [from, to) 切成每份约 size 层；每份的起点对齐到你的发言，退不回去就往后找
+function planChunks(from, to, size, includeHidden) {
+    const chat = SillyTavern.getContext().chat || [];
+    const chunks = [];
+    let start = from;
+    while (start < to) {
+        let end = Math.min(start + size, to);
+        if (end < to) {
+            let e = end;
+            while (e > start + 1 && !chat[e]?.is_user) e--;
+            if (e > start && chat[e]?.is_user) end = e;
+            else {
+                e = end;
+                while (e < to && !chat[e]?.is_user) e++;
+                end = e;
+            }
+        }
+        if (buildTranscript({ from: start, to: end }, includeHidden).trim()) {
+            chunks.push({ from: start, to: end, text: null, done: false });
+        }
+        start = end;
+    }
+    return chunks;
+}
+
+// 弹窗设置 → 返回批量计划；取消返回 null
+async function setupBatch(meta) {
+    const ctx = SillyTavern.getContext();
+    const s = getSettings();
+    const chat = ctx.chat || [];
+    const def = computeRange(meta, s.keepLast);
+    const defTo = def ? def.to : Math.max(0, chat.length - s.keepLast);
+    const defFrom = meta.summarizedUpTo || 0;
+    const anyHidden = chat.slice(defFrom, defTo).some((m) => m?.is_system);
+
+    const r = await openModal({
+        heading: '批量总结',
+        message: `当前共 ${chat.length} 层（#0 – #${chat.length - 1}）。把范围切成若干份，每份生成一条总结并写入世界书，写完隐藏对应楼层。`,
+        fields: [
+            { key: 'from', label: '起始楼层（含）', type: 'input', numeric: true, value: defFrom },
+            { key: 'to', label: `结束楼层（不含）；默认已留出最近 ${s.keepLast} 层`, type: 'input', numeric: true, value: defTo },
+            { key: 'size', label: '每份大约多少层', type: 'input', numeric: true, value: 20 },
+            {
+                key: 'mode',
+                label: '模式',
+                type: 'select',
+                value: 'step',
+                options: [
+                    ['step', '逐份确认：生成一份，检查编辑后保存，再生成下一份'],
+                    ['auto', '全部生成完，再逐份检查（也可一键直接保存其余）'],
+                ],
+            },
+            { key: 'hidden', label: '连已隐藏的楼层一起总结（系统消息也会被算进去）', type: 'checkbox', value: anyHidden },
+            { key: 'chain', label: '把上一份总结附在下一份的提示里，让前后衔接', type: 'checkbox', value: false },
+        ],
+        buttons: [
+            { id: 'ok', label: '下一步', primary: true },
+            { id: 'cancel', label: '取消' },
+        ],
+        escapeId: 'cancel',
+    });
+    if (r.id !== 'ok') return null;
+
+    const from = Math.max(0, parseInt(r.values.from, 10));
+    const to = Math.min(chat.length, parseInt(r.values.to, 10));
+    const size = parseInt(r.values.size, 10);
+    if (![from, to, size].every(Number.isFinite) || from >= to || size < 2) {
+        toastr.warning('范围或每份层数不对（起始要小于结束，每份至少 2 层）', '总结助手');
+        return null;
+    }
+    const chunks = planChunks(from, to, size, r.values.hidden);
+    if (!chunks.length) {
+        toastr.warning('这个范围里没有可总结的内容（已隐藏的楼层没勾选的话会被跳过）', '总结助手');
+        return null;
+    }
+    const c = await openModal({
+        heading: '确认批量计划',
+        message:
+            `范围 #${from} – #${to - 1}，共 ${chunks.length} 份（约每份 ${size} 层），` +
+            `需要调用 ${chunks.length} 次 API、写入 ${chunks.length} 条世界书条目。\\n` +
+            `第一份：#${chunks[0].from} – #${chunks[0].to - 1}；最后一份：#${chunks.at(-1).from} – #${chunks.at(-1).to - 1}。`,
+        buttons: [
+            { id: 'go', label: '开始', primary: true },
+            { id: 'cancel', label: '取消' },
+        ],
+        escapeId: 'cancel',
+    });
+    if (c.id !== 'go') return null;
+    return { mode: r.values.mode, includeHidden: !!r.values.hidden, chainPrev: !!r.values.chain, prompt: s.summaryPrompt, chunks };
+}
+
+async function runBatch(batch) {
+    const ctx = SillyTavern.getContext();
+    const meta = getMeta();
+    const total = batch.chunks.length;
+    const opts = () => ({ includeHidden: batch.includeHidden });
+    const rangeOf = (c) => ({ from: c.from, to: Math.min(c.to, (ctx.chat || []).length) });
+    const prevTextFor = (i) => {
+        if (!batch.chainPrev) return '';
+        for (let j = i - 1; j >= 0; j--) if (batch.chunks[j].text) return batch.chunks[j].text;
+        return '';
+    };
+    const gen = (i) =>
+        generateWithRetry(rangeOf(batch.chunks[i]), batch.prompt, {
+            ...opts(),
+            prevText: prevTextFor(i),
+            label: `正在生成总结（${i + 1}/${total}）…`,
+        });
+
+    // 全部生成完再检查：先把没生成的都生成好
+    if (batch.mode === 'auto') {
+        for (let i = 0; i < total; i++) {
+            const c = batch.chunks[i];
+            if (c.done || c.text) continue;
+            const t = await gen(i);
+            if (t === null) {
+                toastr.info('批量已暂停，已生成的会保留，再次点「批量总结」可继续', '总结助手');
+                return;
+            }
+            c.text = t;
+            await saveMeta();
+        }
+    }
+
+    let saveAll = false;
+    for (let i = 0; i < total; i++) {
+        const c = batch.chunks[i];
+        if (c.done) continue;
+        const range = rangeOf(c);
+
+        // 上次已写入世界书、只差隐藏楼层的：先收尾
+        if (meta.draft?.written && meta.draft.range?.from === c.from) {
+            if (await commitSummary(meta.draft.name, meta.draft.text, range)) {
+                c.done = true;
+                c.text = meta.summaries.at(-1)?.text ?? c.text;
+                await saveMeta();
+                continue;
+            }
+            return;
+        }
+
+        if (!c.text) {
+            const t = await gen(i);
+            if (t === null) {
+                toastr.info('批量已暂停，再次点「批量总结」可继续', '总结助手');
+                return;
+            }
+            c.text = t;
+            await saveMeta();
+        }
+
+        const name = `总结${meta.summaries.length + 1}`;
+        if (saveAll) {
+            if (!(await commitSummary(name, c.text, range))) {
+                toastr.warning('直接保存失败，已暂停；再次点「批量总结」可继续', '总结助手');
+                return;
+            }
+        } else {
+            const res = await reviewDraft({
+                range,
+                name,
+                text: c.text,
+                prompt: batch.prompt,
+                opts: { ...opts(), prevText: prevTextFor(i), label: `正在生成总结（${i + 1}/${total}）…` },
+                batch: { chunk: c, index: i, total, allowSaveAll: batch.mode === 'auto' && i < total - 1 },
+            });
+            if (res.status === 'later' || res.status === 'drop') return;
+            c.text = res.text;
+            if (res.status === 'saveall') saveAll = true;
+        }
+        c.done = true;
+        await saveMeta();
+    }
+    meta.batch = null;
+    await saveMeta();
+    toastr.success(`批量总结完成，共 ${total} 份`, '总结助手');
+}
+
+async function startBatch() {
+    if (flowActive) return;
+    flowActive = true;
+    try {
+        const ctx = SillyTavern.getContext();
+        const meta = getMeta();
+        if (!(ctx.chat || []).length) {
+            toastr.warning('当前没有聊天内容', '总结助手');
+            return;
+        }
+        if (meta.draft && !(meta.batch && meta.draft.written)) {
+            toastr.warning('先处理掉现有的总结草稿（点「开始总结 / 打开草稿」）', '总结助手');
+            return;
+        }
+        let batch = meta.batch;
+        if (batch && !batch.chunks.some((c) => !c.done)) batch = null;
+        if (batch) {
+            const left = batch.chunks.filter((c) => !c.done).length;
+            const r = await openModal({
+                heading: '有未完成的批量总结',
+                message: `共 ${batch.chunks.length} 份，还剩 ${left} 份没保存。`,
+                buttons: [
+                    { id: 'resume', label: '继续', primary: true },
+                    { id: 'reset', label: '丢弃进度并重新设置' },
+                    { id: 'cancel', label: '取消' },
+                ],
+                escapeId: 'cancel',
+            });
+            if (r.id === 'cancel') return;
+            if (r.id === 'reset') {
+                batch = null;
+                meta.batch = null;
+                await saveMeta();
+            }
+        }
+        if (!batch) {
+            batch = await setupBatch(meta);
+            if (!batch) return;
+            meta.batch = batch;
+            await saveMeta();
+        }
+        await runBatch(meta.batch);
+    } catch (err) {
+        console.error('[总结助手] 批量总结出错', err);
+        toastr.error('批量总结出错，详情见控制台', '总结助手');
     } finally {
         flowActive = false;
         refreshStatus();
@@ -750,6 +1025,7 @@ function buildPanel() {
           </div>
           <div class="shelper-row">
             <div id="shelper_start" class="menu_button">开始总结 / 打开草稿</div>
+            <div id="shelper_batch" class="menu_button">批量总结（补总结前面的楼层）</div>
             <div id="shelper_count" class="menu_button">统计当前楼层</div>
           </div>
           <div class="shelper-row">
@@ -925,6 +1201,7 @@ function buildPanel() {
     });
     $('#shelper_count').on('click', refreshStatus);
     $('#shelper_start').on('click', () => startFlow());
+    $('#shelper_batch').on('click', () => startBatch());
     $('#shelper_clear').on('click', async () => {
         if (!window.confirm('清空本聊天已保存的总结、草稿和进度？')) return;
         const meta = getMeta();
