@@ -1,4 +1,4 @@
-// 总结助手 v0.6.0
+// Old-School-Auto-Summary v1.5.0（原「总结助手」；v1.x 为二级总结功能，第 6 步：打磨）
 // 达到阈值提醒 → 生成总结（优先酒馆助手 generateRaw）→ 可编辑弹窗 → 确认后写入世界书（复制模板条目）→ 隐藏已总结楼层
 
 const MODULE = 'summary_helper';
@@ -666,7 +666,7 @@ async function setupBatch(meta) {
         heading: '确认批量计划',
         message:
             `范围 #${from} – #${to - 1}，共 ${chunks.length} 份（约每份 ${size} 层），` +
-            `需要调用 ${chunks.length} 次 API、写入 ${chunks.length} 条世界书条目。\\n` +
+            `需要调用 ${chunks.length} 次 API、写入 ${chunks.length} 条世界书条目。\n` +
             `第一份：#${chunks[0].from} – #${chunks[0].to - 1}；最后一份：#${chunks.at(-1).from} – #${chunks.at(-1).to - 1}。`,
         buttons: [
             { id: 'go', label: '开始', primary: true },
@@ -861,6 +861,1546 @@ async function maybePrompt() {
     }
 }
 
+/* ---------------- 二级总结：预设与聊天绑定（v1.0.0 第 1 步） ---------------- */
+
+// 每套预设的字段。后面几步用到的字段先留好位置，第 1 步只在界面里编辑名称、来源书、目标书、模板条目
+const L2_PRESET_DEFAULTS = Object.freeze({
+    sourceBook: '', // 来源书（一级总结所在）
+    targetBook: '', // 目标书（二级总结写入）
+    templateUid: null, // 目标书里的模板条目 uid
+    triggerCount: 10, // 来源书已启用条目数达到多少时提醒（第 2 步）
+    prompt: '', // 二级总结提示词，空则用内置默认（第 3 步）
+    startOrder: 100, // 新条目起始顺序（第 5 步）
+    closeSource: true, // 完成后默认关闭来源条目（第 4 步）
+});
+
+const askedChats = new Set(); // 本次页面会话里已经问过绑定的聊天，不重复问
+let askingBind = false;
+
+function getL2() {
+    const s = getSettings();
+    if (!s.l2 || typeof s.l2 !== 'object') s.l2 = {};
+    const l2 = s.l2;
+    if (!Array.isArray(l2.presets)) l2.presets = [];
+    if (typeof l2.activeId !== 'string') l2.activeId = '';
+    if (!Number.isFinite(l2.popupSeconds) || l2.popupSeconds < 1) l2.popupSeconds = 15; // 提醒弹窗停留秒数（所有预设通用）
+    if (!Number.isFinite(l2.maxInputTokens) || l2.maxInputTokens < 0) l2.maxInputTokens = 24000; // 单次发送的 token 提示上限，0 = 不提醒
+    if (!l2.bindings || typeof l2.bindings !== 'object') l2.bindings = {}; // 聊天 id → 预设 id
+    if (!Array.isArray(l2.backups)) l2.backups = []; // 写入前的自动备份，最新在前
+    for (const p of l2.presets) {
+        for (const k of Object.keys(L2_PRESET_DEFAULTS)) {
+            if (!Object.hasOwn(p, k)) p[k] = L2_PRESET_DEFAULTS[k];
+        }
+    }
+    return l2;
+}
+
+function getActivePreset() {
+    const l2 = getL2();
+    return l2.presets.find((p) => p.id === l2.activeId) || null;
+}
+
+function getChatId() {
+    const ctx = SillyTavern.getContext();
+    return String((typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : ctx.chatId) || '');
+}
+
+function newPresetId() {
+    return globalThis.crypto?.randomUUID ? crypto.randomUUID() : `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function countBound(l2, presetId) {
+    return Object.values(l2.bindings).filter((id) => id === presetId).length;
+}
+
+// 来源书/目标书被删除时提示重选
+function warnMissingBooks(p) {
+    const getNames = getTHApi('getWorldbookNames');
+    if (!getNames) return;
+    const names = getNames();
+    const lost = [];
+    if (p.sourceBook && !names.includes(p.sourceBook)) lost.push(`来源书「${p.sourceBook}」`);
+    if (p.targetBook && !names.includes(p.targetBook)) lost.push(`目标书「${p.targetBook}」`);
+    if (lost.length) toastr.warning(`预设「${p.name}」的${lost.join('、')}已不存在，请重新选择`, '总结助手');
+}
+
+async function askPresetName(heading, value = '') {
+    const r = await openModal({
+        heading,
+        fields: [{ key: 'name', label: '预设名称', type: 'input', value }],
+        buttons: [
+            { id: 'ok', label: '确定', primary: true },
+            { id: 'cancel', label: '取消' },
+        ],
+        escapeId: 'cancel',
+    });
+    if (r.id !== 'ok') return null;
+    const name = r.values.name.trim();
+    if (!name) {
+        toastr.warning('预设名称不能为空', '总结助手');
+        return null;
+    }
+    return name;
+}
+
+function addPreset(name, base = null) {
+    const l2 = getL2();
+    const p = { ...structuredClone(L2_PRESET_DEFAULTS), ...(base ? structuredClone(base) : {}), id: newPresetId(), name };
+    l2.presets.push(p);
+    l2.activeId = p.id;
+    saveSettings();
+    return p;
+}
+
+// 新聊天还没绑定预设时询问；返回后已处理好绑定与激活
+async function askBindForChat(chatId) {
+    const l2 = getL2();
+    const r = await openModal({
+        heading: '这个聊天用哪套二级总结预设？',
+        message: `聊天「${chatId}」还没有绑定预设。绑定后，以后打开这个聊天会自动切到它。`,
+        fields: [
+            {
+                key: 'preset',
+                label: '预设',
+                type: 'select',
+                value: l2.activeId,
+                options: [...l2.presets.map((p) => [p.id, p.name || '(未命名)']), ['__new', '＋ 新建一套预设']],
+            },
+        ],
+        buttons: [
+            { id: 'bind', label: '绑定并使用', primary: true },
+            { id: 'once', label: '仅这次使用，不绑定' },
+            { id: 'later', label: '稍后再说' },
+        ],
+        escapeId: 'later',
+    });
+    if (r.id === 'later') return;
+    if (getChatId() !== chatId) return; // 弹窗期间已经换了聊天，结果作废
+    let id = r.values.preset;
+    if (id === '__new') {
+        const name = await askPresetName('新建预设');
+        if (!name) return;
+        id = addPreset(name).id;
+    }
+    if (!l2.presets.some((p) => p.id === id)) return;
+    l2.activeId = id;
+    if (r.id === 'bind') l2.bindings[chatId] = id;
+    saveSettings();
+    renderL2();
+    const p = getActivePreset();
+    if (p) warnMissingBooks(p);
+    setTimeout(checkL2Trigger, 300);
+}
+
+// 切换聊天：已绑定 → 自动切预设；未绑定且有预设 → 询问；绑定失效 → 回退为重新选择
+async function onChatChanged() {
+    try {
+        const chatId = getChatId();
+        if (!chatId) return;
+        const l2 = getL2();
+        const boundId = l2.bindings[chatId];
+        if (boundId) {
+            const p = l2.presets.find((x) => x.id === boundId);
+            if (p) {
+                l2.activeId = p.id;
+                saveSettings();
+                renderL2();
+                warnMissingBooks(p);
+                return;
+            }
+            delete l2.bindings[chatId];
+            saveSettings();
+            toastr.warning('这个聊天绑定的预设已不存在，请重新选择', '总结助手');
+        }
+        renderL2();
+        if (!l2.presets.length || askingBind || askedChats.has(chatId)) return;
+        askedChats.add(chatId);
+        askingBind = true;
+        try {
+            await askBindForChat(chatId);
+        } finally {
+            askingBind = false;
+        }
+        if (getChatId() !== chatId) await onChatChanged(); // 弹窗期间换了聊天，给新聊天重新走一遍
+    } catch (err) {
+        console.error('[总结助手] 切换聊天时处理预设出错', err);
+    }
+}
+
+/* ---- 二级总结：设置界面 ---- */
+
+function fillBookSelect(sel, current) {
+    const getNames = getTHApi('getWorldbookNames');
+    const names = getNames ? getNames() : [];
+    const options = [['', getNames ? '（未选择）' : '（没检测到酒馆助手）'], ...names.map((n) => [n, n])];
+    if (current && !names.includes(current)) options.push([current, getNames ? `${current}（已不存在，请重选）` : current]);
+    fillSelect(sel, options, current);
+}
+
+async function renderL2Templates(p) {
+    const options = [['', '（不选，写入时再选）']];
+    let value = '';
+    const getWorldbook = getTHApi('getWorldbook');
+    if (p.targetBook && getWorldbook) {
+        try {
+            const entries = await getWorldbook(p.targetBook);
+            for (const e of entries) options.push([String(e.uid), e.name || `(无标题 #${e.uid})`]);
+            if (p.templateUid != null) {
+                if (entries.some((e) => e.uid === p.templateUid)) value = String(p.templateUid);
+                else {
+                    options.push(['__missing', '（原模板条目已不存在，请重选）']);
+                    value = '__missing';
+                }
+            }
+        } catch (err) {
+            console.warn('[总结助手] 读取目标书失败', err);
+            options[0][1] = '（读取目标书失败，请重选目标书）';
+        }
+    }
+    if (getActivePreset()?.id !== p.id) return; // 读取期间已切换预设
+    fillSelect($('#l2_tpl'), options, value);
+}
+
+function renderL2() {
+    if (!document.getElementById('l2_preset')) return;
+    renderL2Backups();
+    const l2 = getL2();
+    const p = getActivePreset();
+    fillSelect(
+        $('#l2_preset'),
+        [['', l2.presets.length ? '（未选择预设）' : '（还没有预设，先新建一套）'], ...l2.presets.map((x) => [x.id, x.name || '(未命名)'])],
+        p ? p.id : '',
+    );
+    $('#l2_body').toggle(!!p);
+    if (!p) return;
+
+    const chatId = getChatId();
+    const boundP = chatId ? l2.presets.find((x) => x.id === l2.bindings[chatId]) : null;
+    let t;
+    if (!chatId) t = '当前没有打开的聊天。';
+    else if (boundP?.id === p.id) t = '当前聊天已绑定此预设。';
+    else if (boundP) t = `当前聊天绑定的是「${boundP.name}」，现在手动用的是此预设。`;
+    else t = '当前聊天还没有绑定预设。';
+    $('#l2_bindinfo').text(`${t} 共 ${countBound(l2, p.id)} 个聊天绑定了此预设。`);
+
+    $('#l2_prompt').val(getL2Prompt(p));
+    $('#l2_order').val(p.startOrder);
+    $('#l2_trigger').val(p.triggerCount);
+    $('#l2_secs').val(l2.popupSeconds);
+    $('#l2_maxtok').val(l2.maxInputTokens);
+    fillBookSelect($('#l2_src'), p.sourceBook);
+    fillBookSelect($('#l2_dst'), p.targetBook);
+    renderL2Templates(p);
+}
+
+function bindL2Panel() {
+    bindL2Backups();
+    $('#l2_preset').on('change', function () {
+        getL2().activeId = String($(this).val() || '');
+        saveSettings();
+        renderL2();
+        const p = getActivePreset();
+        if (p) warnMissingBooks(p);
+    });
+
+    $('#l2_new').on('click', async () => {
+        const name = await askPresetName('新建预设');
+        if (!name) return;
+        addPreset(name);
+        renderL2();
+    });
+
+    $('#l2_copy').on('click', async () => {
+        const src = getActivePreset();
+        if (!src) return toastr.info('先选一套预设', '总结助手');
+        const name = await askPresetName('复制预设（不复制聊天绑定）', `${src.name} 副本`);
+        if (!name) return;
+        addPreset(name, src);
+        renderL2();
+    });
+
+    $('#l2_rename').on('click', async () => {
+        const p = getActivePreset();
+        if (!p) return toastr.info('先选一套预设', '总结助手');
+        const name = await askPresetName('重命名预设', p.name);
+        if (!name) return;
+        p.name = name;
+        saveSettings();
+        renderL2();
+    });
+
+    $('#l2_del').on('click', async () => {
+        const p = getActivePreset();
+        if (!p) return toastr.info('先选一套预设', '总结助手');
+        const l2 = getL2();
+        const n = countBound(l2, p.id);
+        const r = await openModal({
+            heading: '删除预设',
+            message: `删除预设「${p.name}」？` + (n ? `绑定了它的 ${n} 个聊天会解除绑定。` : ''),
+            buttons: [
+                { id: 'ok', label: '删除', primary: true },
+                { id: 'cancel', label: '取消' },
+            ],
+            escapeId: 'cancel',
+        });
+        if (r.id !== 'ok') return;
+        l2.presets = l2.presets.filter((x) => x.id !== p.id);
+        for (const k of Object.keys(l2.bindings)) if (l2.bindings[k] === p.id) delete l2.bindings[k];
+        const nextId = l2.bindings[getChatId()];
+        l2.activeId = l2.presets.some((x) => x.id === nextId) ? nextId : '';
+        saveSettings();
+        renderL2();
+    });
+
+    $('#l2_bind').on('click', () => {
+        const p = getActivePreset();
+        const chatId = getChatId();
+        if (!p) return toastr.info('先选一套预设', '总结助手');
+        if (!chatId) return toastr.warning('当前没有打开的聊天', '总结助手');
+        getL2().bindings[chatId] = p.id;
+        saveSettings();
+        renderL2();
+        toastr.success(`已把当前聊天绑定到「${p.name}」`, '总结助手');
+    });
+
+    $('#l2_unbind').on('click', () => {
+        const chatId = getChatId();
+        const l2 = getL2();
+        if (!chatId || !l2.bindings[chatId]) return toastr.info('当前聊天没有绑定', '总结助手');
+        delete l2.bindings[chatId];
+        saveSettings();
+        renderL2();
+    });
+
+    $('#l2_src').on('change', function () {
+        const p = getActivePreset();
+        if (!p) return;
+        p.sourceBook = String($(this).val() || '');
+        saveSettings();
+        warnSameBook(p);
+    });
+
+    $('#l2_dst').on('change', function () {
+        const p = getActivePreset();
+        if (!p) return;
+        p.targetBook = String($(this).val() || '');
+        p.templateUid = null; // 换目标书后，原模板条目不再适用
+        saveSettings();
+        warnSameBook(p);
+        renderL2Templates(p);
+    });
+
+    $('#l2_tpl').on('change', function () {
+        const p = getActivePreset();
+        const v = String($(this).val());
+        if (!p || v === '__missing') return;
+        p.templateUid = v === '' ? null : Number(v);
+        saveSettings();
+    });
+
+    $('#l2_prompt').on('input', function () {
+        const p = getActivePreset();
+        if (!p) return;
+        p.prompt = String($(this).val());
+        saveSettings();
+    });
+
+    $('#l2_prompt_reset').on('click', () => {
+        const p = getActivePreset();
+        if (!p) return;
+        p.prompt = '';
+        $('#l2_prompt').val(DEFAULT_L2_PROMPT);
+        saveSettings();
+    });
+
+    $('#l2_trigger').on('input', function () {
+        const p = getActivePreset();
+        const v = parseInt($(this).val(), 10);
+        if (!p || !Number.isFinite(v) || v < 0) return;
+        p.triggerCount = v;
+        l2Notified.delete(p.id);
+        saveSettings();
+    });
+
+    $('#l2_order').on('input', function () {
+        const p = getActivePreset();
+        const v = parseInt($(this).val(), 10);
+        if (!p || !Number.isFinite(v)) return;
+        p.startOrder = v;
+        saveSettings();
+    });
+
+    $('#l2_maxtok').on('input', function () {
+        const v = parseInt($(this).val(), 10);
+        if (!Number.isFinite(v) || v < 0) return;
+        getL2().maxInputTokens = v;
+        saveSettings();
+    });
+
+    $('#l2_export').on('click', () => exportL2Presets());
+    $('#l2_import').on('click', () => importL2Presets());
+
+    $('#l2_secs').on('input', function () {
+        const v = parseInt($(this).val(), 10);
+        if (!Number.isFinite(v) || v < 1) return;
+        getL2().popupSeconds = v;
+        saveSettings();
+    });
+
+    $('#l2_open').on('click', () => startL2Flow());
+
+    $('#l2_reload').on('click', () => {
+        renderL2();
+        const p = getActivePreset();
+        if (p) warnMissingBooks(p);
+    });
+}
+
+/* ---------------- 二级总结：读取与勾选（v1.1.0 第 2 步） ---------------- */
+
+let l2Busy = false; // 勾选界面打开期间，不再弹提醒
+let l2Selection = null; // 最近一次确认的勾选：{ presetId, sourceBook, targetBook, src: [uid], dst: [uid] }（第 3 步取用）
+const l2Notified = new Map(); // 预设 id → 上次提醒时的已启用条数，同样条数不重复提醒
+
+const entryTitle = (e) => e.name || `(无标题 #${e.uid})`;
+const entryLen = (e) => String(e.content ?? '').length;
+const lightLabel = (e) => (e.strategy?.type === 'constant' ? '蓝灯' : e.strategy?.type === 'selective' ? '绿灯' : String(e.strategy?.type || '其他'));
+
+async function readBookEntries(book, role) {
+    const getWB = getTHApi('getWorldbook');
+    if (!getWB) throw new Error('没检测到酒馆助手的世界书接口');
+    try {
+        return await getWB(book);
+    } catch (err) {
+        console.warn('[总结助手] 读取世界书失败', err);
+        throw new Error(`读取${role}「${book}」失败（可能已被删除，请在设置里重新选择）`);
+    }
+}
+
+function makeSelectRow(entry, checked, metaText, onChange) {
+    const row = document.createElement('label');
+    row.className = 'shelper-sel-row' + (entry.enabled === false ? ' off' : '');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = checked;
+    cb.addEventListener('change', onChange);
+    const main = document.createElement('div');
+    main.className = 'shelper-sel-main';
+    const title = document.createElement('div');
+    title.className = 'shelper-sel-title';
+    title.textContent = entryTitle(entry);
+    const meta = document.createElement('div');
+    meta.className = 'shelper-sel-meta';
+    meta.textContent = metaText;
+    main.append(title, meta);
+    row.append(cb, main);
+    return { entry, row, cb };
+}
+
+function makeToolBtn(label, onClick) {
+    const b = document.createElement('div');
+    b.className = 'menu_button';
+    b.textContent = label;
+    b.addEventListener('click', onClick);
+    return b;
+}
+
+// 勾选界面：来源书条目（要整理的）+ 目标书条目（允许改动的）。确认后返回选择，取消返回 null
+async function openL2Selection() {
+    if (l2Busy) return null;
+    const p = getActivePreset();
+    if (!p) {
+        toastr.warning('先在设置里选一套二级总结预设', '总结助手');
+        return null;
+    }
+    if (!p.sourceBook) {
+        toastr.warning('这套预设还没选来源书', '总结助手');
+        return null;
+    }
+    let srcEntries;
+    let dstEntries = [];
+    try {
+        srcEntries = await readBookEntries(p.sourceBook, '来源书');
+        if (p.targetBook) dstEntries = await readBookEntries(p.targetBook, '目标书');
+    } catch (err) {
+        toastr.error(String(err?.message || err), '总结助手');
+        return null;
+    }
+
+    const prev = l2Selection && l2Selection.presetId === p.id && l2Selection.sourceBook === p.sourceBook && l2Selection.targetBook === p.targetBook ? l2Selection : null;
+    const prevSrc = new Set(prev?.src ?? []);
+    const prevDst = new Set(prev?.dst ?? []);
+
+    l2Busy = true;
+    return await new Promise((resolve) => {
+        const overlay = document.createElement('div');
+        overlay.className = 'shelper-overlay';
+        const box = document.createElement('div');
+        box.className = 'shelper-modal';
+
+        const title = document.createElement('div');
+        title.className = 'shelper-modal-title';
+        title.textContent = `二级总结 · 选择条目`;
+        const msg = document.createElement('div');
+        msg.className = 'shelper-modal-msg';
+        msg.textContent = `预设「${p.name}」：来源书「${p.sourceBook}」→ 目标书「${p.targetBook || '未选择'}」`;
+        const body = document.createElement('div');
+        body.className = 'shelper-modal-body';
+        const summary = document.createElement('div');
+        summary.className = 'shelper-sel-summary';
+
+        const srcRows = [];
+        const dstRows = [];
+        const updateSummary = () => {
+            const s = srcRows.filter((r) => r.cb.checked);
+            const d = dstRows.filter((r) => r.cb.checked);
+            const sl = s.reduce((n, r) => n + entryLen(r.entry), 0);
+            const dl = d.reduce((n, r) => n + entryLen(r.entry), 0);
+            summary.textContent = `已选来源 ${s.length} 条 · ${sl} 字；允许改动 ${d.length} 条 · ${dl} 字；合计 ${sl + dl} 字`;
+        };
+
+        // 来源区
+        const srcLabel = document.createElement('div');
+        srcLabel.className = 'shelper-modal-label';
+        srcLabel.textContent = `来源书条目（共 ${srcEntries.length} 条，已启用 ${srcEntries.filter((e) => e.enabled).length} 条；勾选 = 本次要整理）`;
+        const srcList = document.createElement('div');
+        srcList.className = 'shelper-sel-list';
+        for (const e of srcEntries) {
+            const r = makeSelectRow(e, prevSrc.has(e.uid), `${entryLen(e)} 字 · ${e.enabled ? '已启用' : '已关闭'}`, updateSummary);
+            srcRows.push(r);
+            srcList.appendChild(r.row);
+        }
+        if (!srcEntries.length) srcList.textContent = '（来源书里没有条目）';
+
+        const onlyRow = document.createElement('label');
+        onlyRow.className = 'shelper-modal-field shelper-modal-check';
+        const onlyCb = document.createElement('input');
+        onlyCb.type = 'checkbox';
+        const onlyTxt = document.createElement('span');
+        onlyTxt.textContent = '只看已启用的（隐藏的条目会取消勾选）';
+        onlyRow.append(onlyCb, onlyTxt);
+        const visibleSrc = () => srcRows.filter((r) => r.row.style.display !== 'none');
+        onlyCb.addEventListener('change', () => {
+            for (const r of srcRows) {
+                const hide = onlyCb.checked && !r.entry.enabled;
+                r.row.style.display = hide ? 'none' : '';
+                if (hide) r.cb.checked = false;
+            }
+            updateSummary();
+        });
+        const srcTools = document.createElement('div');
+        srcTools.className = 'shelper-row-grid';
+        srcTools.append(
+            makeToolBtn('全选', () => {
+                visibleSrc().forEach((r) => (r.cb.checked = true));
+                updateSummary();
+            }),
+            makeToolBtn('反选', () => {
+                visibleSrc().forEach((r) => (r.cb.checked = !r.cb.checked));
+                updateSummary();
+            }),
+        );
+
+        // 目标区
+        const dstLabel = document.createElement('div');
+        dstLabel.className = 'shelper-modal-label';
+        dstLabel.textContent = `目标书里已有的整理条目（共 ${dstEntries.length} 条；勾选 = 本次允许模型改动，未勾选的原样不动）`;
+        const dstList = document.createElement('div');
+        dstList.className = 'shelper-sel-list';
+        for (const e of dstEntries) {
+            const r = makeSelectRow(e, prevDst.has(e.uid), `${lightLabel(e)} · ${entryLen(e)} 字`, updateSummary);
+            dstRows.push(r);
+            dstList.appendChild(r.row);
+        }
+        if (!dstEntries.length) dstList.textContent = p.targetBook ? '（目标书里还没有条目，首次整理会全部新建）' : '（还没选目标书）';
+        const dstTools = document.createElement('div');
+        dstTools.className = 'shelper-row-grid';
+        dstTools.append(
+            makeToolBtn('全选', () => {
+                dstRows.forEach((r) => (r.cb.checked = true));
+                updateSummary();
+            }),
+            makeToolBtn('反选', () => {
+                dstRows.forEach((r) => (r.cb.checked = !r.cb.checked));
+                updateSummary();
+            }),
+        );
+
+        body.append(srcLabel, onlyRow, srcTools, srcList, dstLabel, dstTools, dstList);
+
+        const bar = document.createElement('div');
+        bar.className = 'shelper-modal-buttons';
+        const onKey = (e) => {
+            if (e.key === 'Escape') {
+                e.stopPropagation();
+                finish(null);
+            }
+        };
+        const finish = (result) => {
+            document.removeEventListener('keydown', onKey, true);
+            l2Busy = false;
+            overlay.remove();
+            resolve(result);
+        };
+        document.addEventListener('keydown', onKey, true);
+        const confirmWith = (mode) => {
+            const src = srcRows.filter((r) => r.cb.checked).map((r) => r.entry.uid);
+            const dst = dstRows.filter((r) => r.cb.checked).map((r) => r.entry.uid);
+            if (mode === 'generate' && !src.length) return toastr.warning('还没有勾选来源条目', '总结助手');
+            if (mode !== 'save' && p.sourceBook && p.sourceBook === p.targetBook) {
+                const both = src.filter((u) => dst.includes(u));
+                if (both.length) return toastr.warning(`来源书和目标书是同一本，有 ${both.length} 条同时被勾成了「来源」和「允许改动」，请取消其中一边`, '总结助手');
+            }
+            l2Selection = { presetId: p.id, sourceBook: p.sourceBook, targetBook: p.targetBook, src, dst };
+            finish({ selection: l2Selection, mode });
+        };
+        const ok = makeToolBtn('生成二级总结', () => confirmWith('generate'));
+        ok.classList.add('shelper-primary');
+        bar.append(
+            ok,
+            makeToolBtn('手动粘贴模型结果', () => confirmWith('paste')),
+            makeToolBtn('仅保存选择', () => confirmWith('save')),
+            makeToolBtn('取消', () => finish(null)),
+        );
+
+        box.append(title, msg, body, summary, bar);
+        overlay.appendChild(box);
+        document.body.appendChild(overlay);
+        updateSummary();
+    });
+}
+
+// 触发提醒：弹窗停留 N 秒后自动消失，底部滑条显示剩余时间；点弹窗进入勾选界面
+function showL2Reminder(p, count) {
+    document.querySelector('.shelper-toast')?.remove();
+    const secs = getL2().popupSeconds;
+    const el = document.createElement('div');
+    el.className = 'shelper-toast';
+    const head = document.createElement('div');
+    head.className = 'shelper-toast-head';
+    const t = document.createElement('div');
+    t.className = 'shelper-toast-title';
+    t.textContent = '二级总结：该整理了';
+    const x = document.createElement('div');
+    x.className = 'shelper-toast-close';
+    x.textContent = '×';
+    head.append(t, x);
+    const text = document.createElement('div');
+    text.className = 'shelper-toast-text';
+    text.textContent = `来源书「${p.sourceBook}」已启用 ${count} 条（触发值 ${p.triggerCount}）。点这里进入勾选。`;
+    const track = document.createElement('div');
+    track.className = 'shelper-toast-bar';
+    const fill = document.createElement('div');
+    fill.className = 'shelper-toast-fill';
+    track.appendChild(fill);
+    el.append(head, text, track);
+    document.body.appendChild(el);
+
+    const close = () => {
+        clearTimeout(timer);
+        el.remove();
+    };
+    const timer = setTimeout(close, secs * 1000);
+    fill.style.transition = `width ${secs}s linear`;
+    requestAnimationFrame(() => requestAnimationFrame(() => (fill.style.width = '0%')));
+    x.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        close();
+    });
+    el.addEventListener('click', () => {
+        close();
+        startL2Flow();
+    });
+}
+
+async function checkL2Trigger() {
+    try {
+        const p = getActivePreset();
+        if (!p || !p.sourceBook || !(p.triggerCount > 0)) return;
+        if (l2Busy || flowActive || askingBind) return;
+        const getWB = getTHApi('getWorldbook');
+        if (!getWB) return;
+        let entries;
+        try {
+            entries = await getWB(p.sourceBook);
+        } catch {
+            return; // 来源书读不到（可能已删除），切换预设时已经提示过
+        }
+        const n = entries.filter((e) => e.enabled).length;
+        if (n < p.triggerCount) {
+            l2Notified.delete(p.id);
+            return;
+        }
+        if (l2Notified.get(p.id) === n) return;
+        l2Notified.set(p.id, n);
+        showL2Reminder(p, n);
+    } catch (err) {
+        console.error('[总结助手] 二级总结触发检查出错', err);
+    }
+}
+
+/* ---------------- 二级总结：生成与解析（v1.2.0 第 3 步） ---------------- */
+
+const DEFAULT_L2_PROMPT = [
+    '请把【来源条目】里的一级总结整理成适合世界书的条目；【已有的整理条目】（带 uid）可以更新，也可以新建条目。',
+    '整理时按主题或时间线归并，保留关键事件、人物关系与情绪变化、已确定的设定与约定、尚未解决的线索；用第三人称、过去时，客观简洁，人名与称呼和原文一致。更新已有条目时，把仍然有效的旧内容和新信息融合，content 写更新后的完整全文。',
+    '蓝灯（常驻）用于任何时候都需要知道的内容：核心设定、长期关系、主线进展。绿灯（关键词触发）用于只在特定人物、地点或事件出现时才需要的细节，并为它写 3–8 个对话里常会出现的触发词。',
+    '只输出一个 JSON 数组，每个元素包含这些字段：action（update 或 create）、uid（update 时填已有条目的 uid 数字）、title、type（blue 或 green）、keys（触发词的字符串数组，绿灯必填）、content。',
+].join('\n');
+
+let l2Result = null; // 最近一次写入成功的结果：{ items, templateUid, closeSource, selection, raw, time }
+
+function getL2Prompt(p) {
+    return p && String(p.prompt || '').trim() ? p.prompt : DEFAULT_L2_PROMPT;
+}
+
+// 发给模型的内容：选中的来源条目 + 勾选的整理条目（带 uid）
+function buildL2Input(srcEntries, dstEntries) {
+    const parts = [`【来源条目】共 ${srcEntries.length} 条`];
+    srcEntries.forEach((e, i) => parts.push(`===== 来源 ${i + 1}：${entryTitle(e)} =====\n${String(e.content ?? '').trim()}`));
+    if (dstEntries.length) {
+        parts.push(`\n【已有的整理条目】共 ${dstEntries.length} 条（可更新，用 uid 指明）`);
+        for (const e of dstEntries) {
+            const keys = e.strategy?.type === 'selective' && Array.isArray(e.strategy?.keys) && e.strategy.keys.length ? `\n触发词：${e.strategy.keys.join('、')}` : '';
+            parts.push(`===== uid=${e.uid} · ${lightLabel(e)} · ${entryTitle(e)} =====${keys}\n${String(e.content ?? '').trim()}`);
+        }
+    } else {
+        parts.push('\n【已有的整理条目】无，全部新建');
+    }
+    return parts.join('\n\n');
+}
+
+async function loadSelectedEntries(sel) {
+    const srcAll = await readBookEntries(sel.sourceBook, '来源书');
+    const dstAll = sel.targetBook && sel.dst.length ? await readBookEntries(sel.targetBook, '目标书') : [];
+    const srcEntries = srcAll.filter((e) => sel.src.includes(e.uid));
+    const dstEntries = dstAll.filter((e) => sel.dst.includes(e.uid));
+    const lost = sel.src.length - srcEntries.length + (sel.dst.length - dstEntries.length);
+    if (lost) toastr.warning(`有 ${lost} 个勾选的条目已不存在，已略过`, '总结助手');
+    return { srcEntries, dstEntries };
+}
+
+// 生成一次二级总结；用户点了“取消生成”返回 null；失败抛错
+async function generateL2Text(userText, systemPrompt, label) {
+    const th = getTH();
+    const id = `shelper_l2_${Date.now()}`;
+    let cancelled = false;
+    const ac = new AbortController();
+    const st = getSettings();
+    const viaProfile = st.apiMode === 'custom' && !!st.apiProfileId;
+    const canCancel = viaProfile || (th && typeof th.stopGenerationById === 'function');
+    const busy = showBusy(
+        label,
+        canCancel
+            ? () => {
+                  cancelled = true;
+                  ac.abort();
+                  try {
+                      th?.stopGenerationById?.(id);
+                  } catch (err) {
+                      console.warn('[总结助手] 取消失败', err);
+                  }
+              }
+            : null,
+    );
+    try {
+        const out = String((await callRaw(userText, systemPrompt, id, ac.signal)) ?? '').trim();
+        if (cancelled) return null;
+        if (!out) throw new Error('模型返回了空内容');
+        return out;
+    } catch (err) {
+        if (cancelled) return null;
+        throw err;
+    } finally {
+        busy.close();
+    }
+}
+
+async function generateL2WithRetry(userText, systemPrompt, label) {
+    while (true) {
+        try {
+            return await generateL2Text(userText, systemPrompt, label);
+        } catch (err) {
+            console.error('[总结助手] 二级总结生成失败', err);
+            const r = await openModal({
+                heading: '生成失败',
+                message: String(err?.message || err),
+                buttons: [
+                    { id: 'retry', label: '重试', primary: true },
+                    { id: 'cancel', label: '取消' },
+                ],
+                escapeId: 'cancel',
+            });
+            if (r.id !== 'retry') return null;
+        }
+    }
+}
+
+// 从模型返回里取出 JSON，整理成统一格式；allowed 是本次允许更新的目标书条目 uid
+function parseL2Output(raw, allowed) {
+    let t = String(raw ?? '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    const fence = t.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fence) t = fence[1].trim();
+    const tryJson = (s) => {
+        try {
+            return JSON.parse(s);
+        } catch {
+            return undefined;
+        }
+    };
+    let data = tryJson(t);
+    if (data === undefined) {
+        const a = t.indexOf('[');
+        const b = t.lastIndexOf(']');
+        if (a >= 0 && b > a) data = tryJson(t.slice(a, b + 1));
+    }
+    if (data === undefined) {
+        const c = t.indexOf('{');
+        const d = t.lastIndexOf('}');
+        if (c >= 0 && d > c) data = tryJson(t.slice(c, d + 1));
+    }
+    if (data === undefined) throw new Error('返回内容里找不到合法的 JSON');
+    if (!Array.isArray(data)) data = Array.isArray(data?.entries) ? data.entries : Array.isArray(data?.items) ? data.items : [data];
+
+    const items = [];
+    const warnings = [];
+    for (const [i, it] of data.entries()) {
+        if (!it || typeof it !== 'object') {
+            warnings.push(`第 ${i + 1} 项不是对象，已略过`);
+            continue;
+        }
+        const title = String(it.title ?? it.name ?? '').trim() || `未命名${i + 1}`;
+        const content = String(it.content ?? '').trim();
+        if (!content) {
+            warnings.push(`「${title}」没有内容，已略过`);
+            continue;
+        }
+        let action = /update|更新/i.test(String(it.action ?? '')) ? 'update' : 'create';
+        let uid = null;
+        if (action === 'update') {
+            uid = Number(it.uid);
+            if (!allowed.has(uid)) {
+                warnings.push(`「${title}」要更新 #${it.uid}，但它没有被勾选为可改动，已改为新建`);
+                action = 'create';
+                uid = null;
+            }
+        }
+        const type = /green|selective|绿/i.test(String(it.type ?? it.light ?? '')) ? 'green' : 'blue';
+        let keys = it.keys ?? it.triggers ?? [];
+        if (typeof keys === 'string') keys = keys.split(/[,，、;；\n]/);
+        keys = Array.isArray(keys) ? keys.map((k) => String(k).trim()).filter(Boolean) : [];
+        if (type === 'green' && !keys.length) warnings.push(`绿灯条目「${title}」没有触发词`);
+        items.push({ action, uid, title, type, keys, content });
+    }
+    const updated = items.filter((x) => x.action === 'update').map((x) => x.uid);
+    const dup = updated.filter((u, i) => updated.indexOf(u) !== i);
+    if (dup.length) warnings.push(`有多条要更新同一个条目：#${[...new Set(dup)].join('、#')}`);
+    if (!items.length) throw new Error('JSON 里没有可用的条目');
+    return { items, warnings };
+}
+
+// 解析模型返回；失败或手动模式时弹出可编辑窗口：重新解析 / 重新生成 / 放弃。放弃返回 null
+async function resolveL2Result({ raw, allowed, canRegen, gen, paste }) {
+    let text = raw;
+    let msg = paste ? '把模型返回的 JSON 粘贴到下面，点「解析」。' : '';
+    let tryParse = !!text.trim();
+    while (true) {
+        if (tryParse) {
+            try {
+                return { ...parseL2Output(text, allowed), raw: text };
+            } catch (err) {
+                msg = `没能解析：${err?.message || err}。可以直接在下面修改后再解析，或重新生成。`;
+            }
+        }
+        const r = await openModal({
+            heading: text.trim() ? '解析模型返回' : '手动粘贴模型结果',
+            message: msg,
+            fields: [{ key: 'text', label: '模型返回的内容', type: 'textarea', value: text, rows: 14, grow: true }],
+            buttons: [{ id: 'parse', label: '解析', primary: true }, ...(canRegen ? [{ id: 'regen', label: '重新生成' }] : []), { id: 'drop', label: '放弃' }],
+            escapeId: 'drop',
+        });
+        text = r.values.text;
+        if (r.id === 'drop') return null;
+        if (r.id === 'regen') {
+            const g = await gen();
+            if (g !== null) text = g;
+        } else if (!text.trim()) {
+            msg = '内容是空的，请粘贴模型返回的 JSON。';
+        }
+        tryParse = !!text.trim();
+    }
+}
+
+// 勾选 → 生成（或手动粘贴）→ 解析 → 审阅
+async function startL2Flow() {
+    if (flowActive) {
+        toastr.info('正在进行其他总结流程，先处理完再来', '总结助手');
+        return;
+    }
+    flowActive = true;
+    try {
+        const r = await openL2Selection();
+        if (!r) return;
+        const sel = r.selection;
+        if (r.mode === 'save') {
+            toastr.success(`已记录选择：来源 ${sel.src.length} 条，允许改动 ${sel.dst.length} 条`, '总结助手');
+            return;
+        }
+        const pr = getActivePreset();
+        if (!pr?.targetBook) {
+            toastr.warning('这套预设还没选目标书，先在设置里选好再来（勾选已保留）', '总结助手');
+            return;
+        }
+        if (pr.sourceBook === pr.targetBook) {
+            const c = await openModal({
+                heading: '来源书和目标书是同一本',
+                message: '整理结果会写回这本书，写入后关闭来源条目也只作用于你勾选的来源条目。确认要这样做吗？',
+                buttons: [
+                    { id: 'go', label: '继续', primary: true },
+                    { id: 'cancel', label: '返回' },
+                ],
+                escapeId: 'cancel',
+            });
+            if (c.id !== 'go') return;
+        }
+        let srcEntries;
+        let dstEntries;
+        try {
+            ({ srcEntries, dstEntries } = await loadSelectedEntries(sel));
+        } catch (err) {
+            toastr.error(String(err?.message || err), '总结助手');
+            return;
+        }
+        const prompt = getL2Prompt(getActivePreset());
+        const canRegen = srcEntries.length > 0;
+        const input = canRegen ? buildL2Input(srcEntries, dstEntries) : '';
+        const gen = () => generateL2WithRetry(input, prompt, '正在生成二级总结…');
+        if (r.mode === 'generate') {
+            const limit = getL2().maxInputTokens;
+            let tokens = null;
+            if (limit > 0) {
+                try {
+                    tokens = await SillyTavern.getContext().getTokenCountAsync(`${prompt}\n${input}`);
+                } catch (err) {
+                    console.warn('[总结助手] 统计 token 失败', err);
+                }
+            }
+            if (tokens !== null && tokens > limit) {
+                const c = await openModal({
+                    heading: '内容比较长',
+                    message: `这次要发给模型的内容约 ${tokens} token，超过了设置的提示上限 ${limit}。条目太多时模型可能漏掉内容，或输出被截断而解析失败，建议少勾几条、分批整理（勾选会保留）。`,
+                    buttons: [
+                        { id: 'go', label: '仍然生成' },
+                        { id: 'back', label: '返回，调整勾选', primary: true },
+                    ],
+                    escapeId: 'back',
+                });
+                if (c.id !== 'go') return;
+            }
+        }
+        let raw = '';
+        if (r.mode === 'generate') {
+            raw = await gen();
+            if (raw === null) return;
+        }
+        const allowed = new Set(dstEntries.map((e) => e.uid));
+        let res = await resolveL2Result({ raw, allowed, canRegen, gen, paste: r.mode === 'paste' });
+        let init = {};
+        while (res) {
+            const rv = await reviewL2Result({ res, dstEntries, preset: getActivePreset(), srcCount: sel.src.length, canRegen, init });
+            if (!rv) return; // 放弃
+            if (rv.status === 'regen') {
+                init = {};
+                const g = await gen();
+                const next = g === null ? null : await resolveL2Result({ raw: g, allowed, canRegen, gen, paste: false });
+                if (next) res = next; // 取消生成或放弃解析时，回到当前这份继续审阅
+                continue;
+            }
+            if (await commitL2(rv, sel, getActivePreset())) {
+                l2Result = { ...res, ...rv, selection: sel, time: Date.now() };
+                break;
+            }
+            // 写入失败：带着已有的修改回到审阅窗口
+            res = { items: rv.items, warnings: [], raw: res.raw };
+            init = { templateUid: rv.templateUid, closeSource: rv.closeSource };
+        }
+    } catch (err) {
+        console.error('[总结助手] 二级总结流程出错', err);
+        toastr.error('二级总结流程出错，详情见控制台', '总结助手');
+    } finally {
+        flowActive = false;
+        refreshStatus();
+    }
+}
+
+/* ---------------- 二级总结：审阅窗口（v1.3.0 第 4 步） ---------------- */
+
+const splitKeys = (v) => String(v ?? '').split(/[,，、;；\n]/).map((k) => k.trim()).filter(Boolean);
+
+function mkSelect(options, value) {
+    const el = document.createElement('select');
+    el.className = 'text_pole';
+    for (const [v, l] of options) {
+        const o = document.createElement('option');
+        o.value = v;
+        o.textContent = l;
+        el.appendChild(o);
+    }
+    el.value = value;
+    return el;
+}
+
+function mkField(label, el) {
+    const w = document.createElement('div');
+    w.className = 'shelper-modal-field';
+    const l = document.createElement('div');
+    l.className = 'shelper-modal-label';
+    l.textContent = label;
+    w.append(l, el);
+    return w;
+}
+
+// 一张卡片 = 一条要写入的条目；全部可编辑，取消勾选「写入」即排除
+function makeReviewCard(it, index, dstEntries, dstMap) {
+    const card = document.createElement('div');
+    card.className = 'shelper-card';
+
+    const head = document.createElement('label');
+    head.className = 'shelper-card-head';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = true;
+    const ht = document.createElement('span');
+    ht.textContent = `第 ${index + 1} 条 · 写入这条`;
+    head.append(cb, ht);
+    cb.addEventListener('change', () => card.classList.toggle('skipped', !cb.checked));
+
+    const actionSel = mkSelect(
+        [['create', '新建'], ...dstEntries.map((e) => [`u${e.uid}`, `更新 #${e.uid}「${entryTitle(e)}」`])],
+        it.action === 'update' && dstMap.has(it.uid) ? `u${it.uid}` : 'create',
+    );
+    const titleInput = document.createElement('input');
+    titleInput.type = 'text';
+    titleInput.className = 'text_pole';
+    titleInput.value = it.title;
+    const typeSel = mkSelect(
+        [
+            ['blue', '蓝灯（常驻）'],
+            ['green', '绿灯（关键词触发）'],
+        ],
+        it.type,
+    );
+    const keysInput = document.createElement('input');
+    keysInput.type = 'text';
+    keysInput.className = 'text_pole';
+    keysInput.value = it.keys.join('、');
+    const keysField = mkField('触发词（用顿号或逗号分隔）', keysInput);
+    const contentTa = document.createElement('textarea');
+    contentTa.className = 'text_pole';
+    contentTa.rows = 8;
+    contentTa.value = it.content;
+
+    const orig = document.createElement('details');
+    orig.className = 'shelper-modal-field';
+    const os = document.createElement('summary');
+    os.className = 'shelper-modal-label';
+    os.textContent = '查看被更新条目的原内容';
+    const ot = document.createElement('div');
+    ot.className = 'shelper-card-orig';
+    orig.append(os, ot);
+
+    const syncAction = () => {
+        const v = actionSel.value;
+        const e = v.startsWith('u') ? dstMap.get(Number(v.slice(1))) : null;
+        orig.style.display = e ? '' : 'none';
+        ot.textContent = e ? String(e.content ?? '') : '';
+    };
+    const syncType = () => {
+        keysField.style.display = typeSel.value === 'green' ? '' : 'none';
+    };
+    actionSel.addEventListener('change', syncAction);
+    typeSel.addEventListener('change', syncType);
+    syncAction();
+    syncType();
+
+    card.append(head, mkField('动作', actionSel), mkField('标题', titleInput), mkField('类型', typeSel), keysField, mkField('内容', contentTa), orig);
+    return { card, cb, actionSel, titleInput, typeSel, keysInput, contentTa };
+}
+
+// 审阅窗口。返回 { status: 'ok', items, templateUid, closeSource } | { status: 'regen' } | null（放弃）
+async function reviewL2Result({ res, dstEntries, preset, srcCount, canRegen, init = {} }) {
+    const dstMap = new Map(dstEntries.map((e) => [e.uid, e]));
+    let tplEntries = [];
+    if (preset.targetBook) {
+        try {
+            tplEntries = await readBookEntries(preset.targetBook, '目标书');
+        } catch (err) {
+            toastr.warning(String(err?.message || err), '总结助手');
+        }
+    }
+
+    return await new Promise((resolve) => {
+        const overlay = document.createElement('div');
+        overlay.className = 'shelper-overlay';
+        const box = document.createElement('div');
+        box.className = 'shelper-modal';
+
+        const title = document.createElement('div');
+        title.className = 'shelper-modal-title';
+        title.textContent = `审阅二级总结 · ${res.items.length} 条`;
+        const msg = document.createElement('div');
+        msg.className = 'shelper-modal-msg';
+        msg.textContent =
+            '每张卡片都可以直接修改；取消勾选「写入这条」就不会写入。' +
+            (preset.targetBook && !tplEntries.length ? '\n目标书里还没有条目，新建的条目会用内置默认设置（常驻、系统、@D 深度 998）。' : '') +
+            (res.warnings.length ? `\n\n注意：\n${res.warnings.map((w) => `· ${w}`).join('\n')}` : '');
+        const body = document.createElement('div');
+        body.className = 'shelper-modal-body';
+        const cards = res.items.map((it, i) => makeReviewCard(it, i, dstEntries, dstMap));
+        cards.forEach((c) => body.appendChild(c.card));
+
+        // 底部：模板条目、关闭来源条目、按钮
+        const foot = document.createElement('div');
+        foot.className = 'shelper-card-foot';
+        const tplOptions = [['', '（不用模板，用内置默认）'], ...tplEntries.map((e) => [String(e.uid), `${entryTitle(e)}（${lightLabel(e)}）`])];
+        const tplWanted = init.templateUid !== undefined ? init.templateUid : preset.templateUid;
+        const tplDefault = tplWanted != null && tplEntries.some((e) => e.uid === tplWanted) ? String(tplWanted) : '';
+        const tplSel = mkSelect(tplOptions, tplDefault);
+        const tplField = mkField('新建条目的模板（除标题、内容、触发词、蓝绿灯外，其余设置沿用它）', tplSel);
+        const closeRow = document.createElement('label');
+        closeRow.className = 'shelper-modal-field shelper-modal-check';
+        const closeCb = document.createElement('input');
+        closeCb.type = 'checkbox';
+        closeCb.checked = init.closeSource !== undefined ? !!init.closeSource : !!preset.closeSource;
+        const closeTxt = document.createElement('span');
+        closeTxt.textContent = `完成后关闭已总结的来源条目（${srcCount} 条，只是禁用，不删除）`;
+        closeRow.append(closeCb, closeTxt);
+
+        const bar = document.createElement('div');
+        bar.className = 'shelper-modal-buttons';
+        const finish = (result) => {
+            overlay.remove();
+            resolve(result);
+        };
+        const confirm = () => {
+            const items = [];
+            const seen = new Set();
+            for (const [i, c] of cards.entries()) {
+                if (!c.cb.checked) continue;
+                const v = c.actionSel.value;
+                const type = c.typeSel.value;
+                const item = {
+                    action: v === 'create' ? 'create' : 'update',
+                    uid: v === 'create' ? null : Number(v.slice(1)),
+                    title: c.titleInput.value.trim(),
+                    type,
+                    keys: type === 'green' ? splitKeys(c.keysInput.value) : [],
+                    content: c.contentTa.value.trim(),
+                };
+                const n = `第 ${i + 1} 条`;
+                if (!item.title) return toastr.warning(`${n}没有标题`, '总结助手');
+                if (!item.content) return toastr.warning(`${n}没有内容`, '总结助手');
+                if (type === 'green' && !item.keys.length) return toastr.warning(`${n}是绿灯但没有触发词（可改成蓝灯，或补上触发词）`, '总结助手');
+                if (item.action === 'update') {
+                    if (seen.has(item.uid)) return toastr.warning(`有两条都要更新 #${item.uid}，请改掉其中一条`, '总结助手');
+                    seen.add(item.uid);
+                }
+                items.push(item);
+            }
+            if (!items.length) return toastr.warning('没有要写入的条目（全部被取消了）', '总结助手');
+            finish({ status: 'ok', items, templateUid: tplSel.value === '' ? null : Number(tplSel.value), closeSource: closeCb.checked });
+        };
+        const ok = makeToolBtn('确认并写入', confirm);
+        ok.classList.add('shelper-primary');
+        bar.append(ok);
+        if (canRegen) bar.append(makeToolBtn('重新生成（丢弃当前修改）', () => finish({ status: 'regen' })));
+        bar.append(
+            makeToolBtn('放弃', async () => {
+                const r = await openModal({
+                    heading: '放弃这次整理结果？',
+                    message: '当前的修改都会丢掉。',
+                    buttons: [
+                        { id: 'drop', label: '放弃', primary: true },
+                        { id: 'back', label: '返回继续编辑' },
+                    ],
+                    escapeId: 'back',
+                });
+                if (r.id === 'drop') finish(null);
+            }),
+        );
+
+        foot.append(tplField, closeRow, bar);
+        box.append(title, msg, body, foot);
+        overlay.appendChild(box);
+        document.body.appendChild(overlay);
+    });
+}
+
+/* ---------------- 二级总结：写入与收尾（v1.4.0 第 5 步） ---------------- */
+
+const L2_MAX_BACKUPS = 5;
+
+const fmtTime = (t) => {
+    const d = new Date(t);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
+function addL2Backup(backup) {
+    const l2 = getL2();
+    l2.backups.unshift(backup);
+    if (l2.backups.length > L2_MAX_BACKUPS) l2.backups.length = L2_MAX_BACKUPS;
+    saveSettings();
+    renderL2Backups();
+}
+
+// 把备份里的条目整本写回（只用于自动回滚和手动恢复）；每本书都会尝试，最后汇总失败的
+async function restoreBackupBooks(backup) {
+    const updateWorldbook = getTHApi('updateWorldbookWith');
+    if (!updateWorldbook) throw new Error('没检测到酒馆助手的 updateWorldbookWith');
+    const names = getTHApi('getWorldbookNames')?.() ?? [];
+    const failed = [];
+    for (const [book, entries] of Object.entries(backup.books)) {
+        try {
+            if (!names.includes(book)) throw new Error('世界书已不存在');
+            await updateWorldbook(book, () => structuredClone(entries));
+        } catch (err) {
+            console.error(`[总结助手] 恢复「${book}」失败`, err);
+            failed.push(`「${book}」：${err?.message || err}`);
+        }
+    }
+    if (failed.length) throw new Error(`这些世界书没能恢复：${failed.join('；')}`);
+}
+
+function buildNewEntry(it, tpl, order) {
+    let entry;
+    if (tpl) {
+        entry = structuredClone(tpl);
+        delete entry.uid;
+        entry.name = it.title;
+        entry.content = it.content;
+        entry.enabled = true;
+        entry.position = { ...entry.position, order };
+    } else {
+        entry = defaultEntry(it.title, it.content, order);
+    }
+    // 除标题、内容、顺序、蓝绿灯类型与触发词外，其余设置全部沿用模板
+    entry.strategy = { ...(entry.strategy || {}), type: it.type === 'green' ? 'selective' : 'constant', keys: it.type === 'green' ? it.keys : [] };
+    return entry;
+}
+
+function applyUpdate(e, it) {
+    return {
+        ...e,
+        name: it.title,
+        content: it.content,
+        strategy: { ...(e.strategy || {}), type: it.type === 'green' ? 'selective' : 'constant', ...(it.type === 'green' ? { keys: it.keys } : {}) },
+    };
+}
+
+// 写入：先校验并备好全部数据 → 备份 → 新建 → 更新 → 关闭来源条目。写入阶段出错会用备份自动回滚。成功返回 true
+async function commitL2(rv, sel, preset) {
+    let backup = null;
+    let wrote = false;
+    try {
+        const createEntries = getTHApi('createWorldbookEntries');
+        const updateWorldbook = getTHApi('updateWorldbookWith');
+        if (!createEntries || !updateWorldbook) throw new Error('没检测到酒馆助手的世界书写入接口（需要 createWorldbookEntries 和 updateWorldbookWith）');
+        const target = preset.targetBook;
+        if (!target) throw new Error('这套预设还没选目标书');
+        const source = preset.sourceBook;
+
+        // 1) 校验与备料（此阶段不写任何东西）
+        const tgt = await readBookEntries(target, '目标书');
+        const updates = new Map(rv.items.filter((x) => x.action === 'update').map((x) => [x.uid, x]));
+        const creates = rv.items.filter((x) => x.action === 'create');
+        for (const uid of updates.keys()) {
+            if (!tgt.some((e) => e.uid === uid)) throw new Error(`要更新的条目 #${uid} 在目标书里已不存在`);
+        }
+        let tpl = null;
+        if (creates.length && rv.templateUid != null) {
+            tpl = tgt.find((e) => e.uid === rv.templateUid);
+            if (!tpl) throw new Error('所选的模板条目已不存在，请在审阅窗口重新选择');
+        }
+        const startOrder = Number.isFinite(preset.startOrder) ? preset.startOrder : 100;
+        const newEntries = creates.map((it, i) => buildNewEntry(it, tpl, startOrder + i));
+
+        const closing = rv.closeSource ? new Set(sel.src) : new Set();
+        const sameBook = closing.size > 0 && source === target;
+        let srcEntries = null;
+        if (closing.size) srcEntries = sameBook ? tgt : await readBookEntries(source, '来源书');
+        const closeCount = srcEntries ? srcEntries.filter((e) => closing.has(e.uid) && e.enabled).length : 0;
+
+        // 2) 备份写入前的状态
+        backup = { id: `bk_${Date.now()}`, time: Date.now(), presetName: preset.name, books: { [target]: structuredClone(tgt) } };
+        if (closing.size && !sameBook) backup.books[source] = structuredClone(srcEntries);
+        addL2Backup(backup);
+
+        // 3) 写入
+        wrote = true;
+        if (newEntries.length) await createEntries(target, newEntries);
+        if (updates.size || sameBook) {
+            await updateWorldbook(target, (entries) =>
+                entries.map((e) => {
+                    let out = updates.has(e.uid) ? applyUpdate(e, updates.get(e.uid)) : e;
+                    if (sameBook && closing.has(e.uid)) out = { ...out, enabled: false };
+                    return out;
+                }),
+            );
+        }
+        if (closing.size && !sameBook) {
+            await updateWorldbook(source, (entries) => entries.map((e) => (closing.has(e.uid) ? { ...e, enabled: false } : e)));
+        }
+
+        // 4) 收尾
+        preset.startOrder = startOrder + newEntries.length;
+        saveSettings();
+        l2Notified.delete(preset.id);
+        l2Selection = null;
+        renderL2();
+        const lines = [];
+        if (updates.size) lines.push(`更新 ${updates.size} 条：${[...updates.values()].map((x) => x.title).join('、')}`);
+        if (newEntries.length) lines.push(`新建 ${newEntries.length} 条（顺序 ${startOrder}–${startOrder + newEntries.length - 1}）：${creates.map((x) => x.title).join('、')}`);
+        lines.push(rv.closeSource ? `关闭来源条目 ${closeCount} 条` : '没有关闭来源条目');
+        lines.push('写入前的状态已备份，可在设置里恢复或导出。');
+        await openModal({
+            heading: '二级总结已写入',
+            message: lines.join('\n'),
+            buttons: [{ id: 'ok', label: '好的', primary: true }],
+            escapeId: 'ok',
+        });
+        return true;
+    } catch (err) {
+        console.error('[总结助手] 二级总结写入失败', err);
+        let note = '没有写入任何内容。';
+        if (wrote && backup) {
+            try {
+                await restoreBackupBooks(backup);
+                note = '已自动恢复到写入前的备份。';
+            } catch (err2) {
+                console.error('[总结助手] 自动回滚失败', err2);
+                note = `自动恢复也失败了（${err2?.message || err2}）。请到设置里的备份手动恢复，或先导出备份。`;
+            }
+        }
+        await openModal({
+            heading: '写入失败',
+            message: `${err?.message || err}\n\n${note}\n已回到审阅窗口，你的修改还在。`,
+            buttons: [{ id: 'ok', label: '返回审阅', primary: true }],
+            escapeId: 'ok',
+        });
+        return false;
+    }
+}
+
+/* ---- 备份：设置界面 ---- */
+
+function renderL2Backups() {
+    if (!document.getElementById('l2_backup')) return;
+    const list = getL2().backups;
+    const options = list.length ? list.map((b) => [b.id, `${fmtTime(b.time)} · ${b.presetName} · ${Object.keys(b.books).join('、')}`]) : [['', '（还没有备份，写入时会自动创建）']];
+    fillSelect($('#l2_backup'), options, options[0][0]);
+}
+
+function selectedBackup() {
+    const id = String($('#l2_backup').val() || '');
+    return getL2().backups.find((b) => b.id === id) || null;
+}
+
+function bindL2Backups() {
+    $('#l2_bk_export').on('click', () => {
+        const b = selectedBackup();
+        if (!b) return toastr.info('没有可导出的备份', '总结助手');
+        const blob = new Blob([JSON.stringify(b, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `old-school-auto-summary-backup-${fmtTime(b.time).replace(/[ :]/g, '-')}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+    });
+
+    $('#l2_bk_restore').on('click', async () => {
+        const b = selectedBackup();
+        if (!b) return toastr.info('没有可恢复的备份', '总结助手');
+        const r = await openModal({
+            heading: '恢复备份',
+            message: `把 ${Object.keys(b.books).map((n) => `「${n}」`).join('、')} 整本恢复到 ${fmtTime(b.time)} 的状态？\n这之后对这些世界书做的所有改动都会丢掉。建议先在酒馆里导出这些世界书留底。`,
+            buttons: [
+                { id: 'ok', label: '恢复', primary: true },
+                { id: 'cancel', label: '取消' },
+            ],
+            escapeId: 'cancel',
+        });
+        if (r.id !== 'ok') return;
+        try {
+            await restoreBackupBooks(b);
+            toastr.success('已恢复', '总结助手');
+        } catch (err) {
+            console.error('[总结助手] 恢复备份失败', err);
+            toastr.error(`恢复失败：${err?.message || err}`, '总结助手');
+        }
+    });
+
+    $('#l2_bk_del').on('click', () => {
+        const b = selectedBackup();
+        if (!b) return;
+        const l2 = getL2();
+        l2.backups = l2.backups.filter((x) => x.id !== b.id);
+        saveSettings();
+        renderL2Backups();
+    });
+}
+
+/* ---------------- 二级总结：预设导入导出（v1.5.0 第 6 步） ---------------- */
+
+const L2_PRESET_FILE_TYPE = 'old-school-auto-summary-presets';
+
+function downloadText(filename, text) {
+    const blob = new Blob([text], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function pickJsonFile() {
+    return new Promise((resolve) => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = '.json,application/json,text/plain';
+        input.addEventListener('change', async () => {
+            const f = input.files?.[0];
+            resolve(f ? await f.text() : null);
+        });
+        input.addEventListener('cancel', () => resolve(null));
+        input.click();
+    });
+}
+
+// 只取认识的字段并检查类型；不合格的返回 null
+function sanitizePreset(raw) {
+    if (!raw || typeof raw !== 'object' || typeof raw.name !== 'string' || !raw.name.trim()) return null;
+    const d = L2_PRESET_DEFAULTS;
+    const num = (v, def, min = -Infinity) => (typeof v === 'number' && Number.isFinite(v) && v >= min ? v : def);
+    return {
+        name: raw.name.trim(),
+        sourceBook: typeof raw.sourceBook === 'string' ? raw.sourceBook : d.sourceBook,
+        targetBook: typeof raw.targetBook === 'string' ? raw.targetBook : d.targetBook,
+        templateUid: typeof raw.templateUid === 'number' && Number.isFinite(raw.templateUid) ? raw.templateUid : null,
+        triggerCount: num(raw.triggerCount, d.triggerCount, 0),
+        prompt: typeof raw.prompt === 'string' ? raw.prompt : d.prompt,
+        startOrder: num(raw.startOrder, d.startOrder),
+        closeSource: typeof raw.closeSource === 'boolean' ? raw.closeSource : d.closeSource,
+    };
+}
+
+// 返回导入的套数；格式不对抛错
+function importL2PresetsFromText(text) {
+    let data;
+    try {
+        data = JSON.parse(text);
+    } catch {
+        throw new Error('不是合法的 JSON');
+    }
+    const list = Array.isArray(data) ? data : Array.isArray(data?.presets) ? data.presets : [data];
+    const clean = list.map(sanitizePreset).filter(Boolean);
+    if (!clean.length) throw new Error('里面没有可用的预设（每套至少要有名称）');
+    const l2 = getL2();
+    const names = new Set(l2.presets.map((p) => p.name));
+    for (const c of clean) {
+        let name = c.name;
+        while (names.has(name)) name += '（导入）';
+        names.add(name);
+        l2.presets.push({ ...c, name, id: newPresetId() });
+    }
+    if (!l2.presets.some((p) => p.id === l2.activeId)) l2.activeId = l2.presets[0].id;
+    saveSettings();
+    return clean.length;
+}
+
+async function exportL2Presets() {
+    const l2 = getL2();
+    if (!l2.presets.length) return toastr.info('还没有预设可导出', '总结助手');
+    const r = await openModal({
+        heading: '导出预设',
+        message: '预设里记的是世界书名称、提示词等设置；聊天绑定不会导出。',
+        fields: [
+            {
+                key: 'which',
+                label: '导出哪些',
+                type: 'select',
+                value: l2.activeId && l2.presets.length > 1 ? l2.activeId : '__all',
+                options: [['__all', `全部预设（${l2.presets.length} 套）`], ...l2.presets.map((p) => [p.id, p.name || '(未命名)'])],
+            },
+        ],
+        buttons: [
+            { id: 'file', label: '下载为文件', primary: true },
+            { id: 'text', label: '显示文本（复制用）' },
+            { id: 'cancel', label: '取消' },
+        ],
+        escapeId: 'cancel',
+    });
+    if (r.id === 'cancel') return;
+    const list = r.values.which === '__all' ? l2.presets : l2.presets.filter((p) => p.id === r.values.which);
+    const json = JSON.stringify({ type: L2_PRESET_FILE_TYPE, version: 1, presets: list.map(({ id, ...rest }) => rest) }, null, 2);
+    if (r.id === 'file') {
+        downloadText(`${L2_PRESET_FILE_TYPE}-${fmtTime(Date.now()).replace(/[ :]/g, '-')}.json`, json);
+        return;
+    }
+    await openModal({
+        heading: '预设文本',
+        message: '全选复制即可，之后用「导入预设」粘贴回来。',
+        fields: [{ key: 'text', label: 'JSON', type: 'textarea', value: json, rows: 14, grow: true }],
+        buttons: [{ id: 'ok', label: '关闭', primary: true }],
+        escapeId: 'ok',
+    });
+}
+
+async function importL2Presets() {
+    let text = '';
+    let msg = '粘贴预设 JSON，或选择导出的文件。同名预设会自动加上「（导入）」。';
+    while (true) {
+        const r = await openModal({
+            heading: '导入预设',
+            message: msg,
+            fields: [{ key: 'text', label: '预设 JSON', type: 'textarea', value: text, rows: 12, grow: true }],
+            buttons: [
+                { id: 'ok', label: '导入', primary: true },
+                { id: 'file', label: '选择文件…' },
+                { id: 'cancel', label: '取消' },
+            ],
+            escapeId: 'cancel',
+        });
+        text = r.values.text;
+        if (r.id === 'cancel') return;
+        if (r.id === 'file') {
+            const t = await pickJsonFile();
+            if (t !== null) text = t;
+            continue;
+        }
+        try {
+            const n = importL2PresetsFromText(text);
+            renderL2();
+            toastr.success(`已导入 ${n} 套预设`, '总结助手');
+            return;
+        } catch (err) {
+            msg = `导入失败：${err?.message || err}`;
+        }
+    }
+}
+
+function warnSameBook(p) {
+    if (p && p.sourceBook && p.sourceBook === p.targetBook) {
+        toastr.warning('来源书和目标书是同一本：整理结果会和一级总结混在同一本书里，勾选时注意别把同一条既当来源又当目标', '总结助手');
+    }
+}
+
 /* ---------------- 设置面板 ---------------- */
 
 function setStatus(text) {
@@ -933,7 +2473,7 @@ function buildPanel() {
     <div class="shelper-settings">
       <div class="inline-drawer">
         <div class="inline-drawer-toggle inline-drawer-header">
-          <b>总结助手</b>
+          <b>Old-School-Auto-Summary</b>
           <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
@@ -1031,6 +2571,83 @@ function buildPanel() {
           <div class="shelper-row">
             <div id="shelper_reset" class="menu_button">恢复默认提示词</div>
             <div id="shelper_clear" class="menu_button">重置本聊天的总结进度</div>
+          </div>
+          <div class="inline-drawer shelper-l2">
+            <div class="inline-drawer-toggle inline-drawer-header">
+              <b>二级总结</b>
+              <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+            </div>
+            <div class="inline-drawer-content">
+              <label class="shelper-field">
+                <span>预设（记忆与聊天相关；切换聊天会自动切到它绑定的预设）</span>
+                <select id="l2_preset" class="text_pole"></select>
+              </label>
+              <div class="shelper-row-grid">
+                <div id="l2_new" class="menu_button">新建</div>
+                <div id="l2_copy" class="menu_button">复制</div>
+                <div id="l2_rename" class="menu_button">重命名</div>
+                <div id="l2_del" class="menu_button">删除</div>
+              </div>
+              <div class="shelper-row-grid">
+                <div id="l2_export" class="menu_button">导出预设</div>
+                <div id="l2_import" class="menu_button">导入预设</div>
+              </div>
+              <div id="l2_body" style="display:none">
+                <div id="l2_bindinfo" class="shelper-status"></div>
+                <div class="shelper-row-grid">
+                  <div id="l2_bind" class="menu_button">绑定当前聊天</div>
+                  <div id="l2_unbind" class="menu_button">解除当前聊天绑定</div>
+                </div>
+                <label class="shelper-field">
+                  <span>来源书（一级总结所在的世界书）</span>
+                  <select id="l2_src" class="text_pole"></select>
+                </label>
+                <label class="shelper-field">
+                  <span>目标书（二级总结写入的世界书）</span>
+                  <select id="l2_dst" class="text_pole"></select>
+                </label>
+                <label class="shelper-field">
+                  <span>模板条目（来自目标书；新条目复制它，写入前还可再改）</span>
+                  <select id="l2_tpl" class="text_pole"></select>
+                </label>
+                <label class="shelper-field">
+                  <span>二级总结提示词（改动自动存入当前预设）</span>
+                  <textarea id="l2_prompt" class="text_pole shelper-prompt" rows="12"></textarea>
+                </label>
+                <div class="shelper-row">
+                  <div id="l2_prompt_reset" class="menu_button">恢复默认提示词</div>
+                </div>
+                <label class="shelper-field">
+                  <span>触发条数（来源书里已启用的条目数达到它时弹出提醒；0 = 不提醒）</span>
+                  <input type="number" id="l2_trigger" class="text_pole" min="0" step="1">
+                </label>
+                <label class="shelper-field">
+                  <span>新条目起始顺序（依次 +1；每次写入后自动后移）</span>
+                  <input type="number" id="l2_order" class="text_pole" step="1">
+                </label>
+                <label class="shelper-field">
+                  <span>提醒弹窗停留秒数（所有预设通用）</span>
+                  <input type="number" id="l2_secs" class="text_pole" min="1" step="1">
+                </label>
+                <label class="shelper-field">
+                  <span>单次发送的 token 提示上限（超过时提醒分批整理；0 = 不提醒；所有预设通用）</span>
+                  <input type="number" id="l2_maxtok" class="text_pole" min="0" step="1000">
+                </label>
+                <div class="shelper-row">
+                  <div id="l2_open" class="menu_button">打开勾选界面</div>
+                  <div id="l2_reload" class="menu_button">刷新世界书列表</div>
+                </div>
+              </div>
+              <label class="shelper-field">
+                <span>写入前的自动备份（保留最近 ${L2_MAX_BACKUPS} 份，所有预设通用）</span>
+                <select id="l2_backup" class="text_pole"></select>
+              </label>
+              <div class="shelper-row-grid">
+                <div id="l2_bk_export" class="menu_button">导出</div>
+                <div id="l2_bk_restore" class="menu_button">恢复</div>
+                <div id="l2_bk_del" class="menu_button">删除</div>
+              </div>
+            </div>
           </div>
           <div id="shelper_status" class="shelper-status"></div>
         </div>
@@ -1202,6 +2819,8 @@ function buildPanel() {
     $('#shelper_count').on('click', refreshStatus);
     $('#shelper_start').on('click', () => startFlow());
     $('#shelper_batch').on('click', () => startBatch());
+    bindL2Panel();
+    renderL2();
     $('#shelper_clear').on('click', async () => {
         if (!window.confirm('清空本聊天已保存的总结、草稿和进度？')) return;
         const meta = getMeta();
@@ -1218,10 +2837,19 @@ jQuery(() => {
     try {
         buildPanel();
         const { eventSource, event_types } = SillyTavern.getContext();
-        eventSource.on(event_types.MESSAGE_RECEIVED, () => setTimeout(maybePrompt, 300));
-        eventSource.on(event_types.CHAT_CHANGED, () => refreshStatus());
+        eventSource.on(event_types.MESSAGE_RECEIVED, () => {
+            setTimeout(maybePrompt, 300);
+            setTimeout(checkL2Trigger, 800);
+        });
+        eventSource.on(event_types.CHAT_CHANGED, () => {
+            refreshStatus();
+            setTimeout(onChatChanged, 500);
+            setTimeout(checkL2Trigger, 1500);
+        });
         console.log('[总结助手] 已加载');
         setTimeout(refreshStatus, 3000);
+        setTimeout(onChatChanged, 3000);
+        setTimeout(checkL2Trigger, 3500);
     } catch (err) {
         console.error('[总结助手] 加载失败', err);
     }

@@ -165,3 +165,194 @@
     width: auto;
     margin: 0;
 }
+
+/* 二级总结 */
+.shelper-l2 {
+    margin-top: 12px;
+}
+
+.shelper-row-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin: 10px 0;
+}
+
+.shelper-row-grid > .menu_button {
+    width: 100%;
+    box-sizing: border-box;
+    writing-mode: horizontal-tb;
+    white-space: normal;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    text-align: center;
+    justify-content: center;
+}
+
+/* 二级总结：勾选界面 */
+.shelper-sel-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 38vh;
+    overflow-y: auto;
+    border: 1px solid var(--SmartThemeBorderColor, #888);
+    border-radius: 6px;
+    padding: 4px;
+}
+
+.shelper-sel-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 6px;
+    border-radius: 4px;
+}
+
+.shelper-sel-row input[type='checkbox'] {
+    flex: none;
+    width: auto;
+    margin: 3px 0 0;
+}
+
+.shelper-sel-row.off {
+    opacity: 0.6;
+}
+
+.shelper-sel-main {
+    flex: 1;
+    min-width: 0;
+}
+
+.shelper-sel-title {
+    overflow-wrap: anywhere;
+}
+
+.shelper-sel-meta {
+    opacity: 0.7;
+    font-size: 0.85em;
+}
+
+.shelper-sel-summary {
+    margin-top: 10px;
+    font-size: 0.9em;
+    opacity: 0.9;
+}
+
+/* 二级总结：触发提醒弹窗（不贴顶；底部滑条是剩余时间） */
+.shelper-toast {
+    position: fixed;
+    top: calc(env(safe-area-inset-top, 0px) + 56px);
+    left: 50%;
+    transform: translateX(-50%);
+    width: 340px;
+    max-width: calc(100vw - 24px);
+    z-index: 20001;
+    box-sizing: border-box;
+    padding: 10px 12px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--SmartThemeBorderColor, #888);
+    background: var(--SmartThemeBlurTintColor, #222);
+    color: var(--SmartThemeBodyColor, #eee);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+    cursor: pointer;
+    overflow: hidden;
+    writing-mode: horizontal-tb;
+}
+
+.shelper-toast-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.shelper-toast-title {
+    font-weight: bold;
+}
+
+.shelper-toast-close {
+    flex: none;
+    padding: 0 8px;
+    font-size: 1.3em;
+    line-height: 1.2;
+    opacity: 0.7;
+}
+
+.shelper-toast-text {
+    margin-top: 4px;
+    overflow-wrap: anywhere;
+}
+
+.shelper-toast-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 4px;
+    background: rgba(128, 128, 128, 0.3);
+}
+
+.shelper-toast-fill {
+    width: 100%;
+    height: 100%;
+    background: var(--SmartThemeQuoteColor, #7aa2f7);
+}
+
+/* 二级总结：审阅卡片 */
+.shelper-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid var(--SmartThemeBorderColor, #888);
+    border-radius: 8px;
+}
+
+.shelper-card.skipped {
+    opacity: 0.45;
+}
+
+.shelper-card-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: bold;
+}
+
+.shelper-card-head input {
+    flex: none;
+    width: auto;
+    margin: 0;
+}
+
+.shelper-card .text_pole {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.shelper-card textarea {
+    resize: vertical;
+    line-height: 1.5;
+}
+
+.shelper-card-orig {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 30vh;
+    overflow-y: auto;
+    padding: 6px;
+    opacity: 0.8;
+    font-size: 0.9em;
+}
+
+.shelper-card-foot {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.shelper-card-foot .shelper-modal-buttons {
+    margin-top: 0;
+}
