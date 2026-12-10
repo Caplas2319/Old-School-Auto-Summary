@@ -1,4 +1,4 @@
-// Old-School-Auto-Summary v1.5.0（原「总结助手」；v1.x 为二级总结功能，第 6 步：打磨）
+// Old-School-Auto-Summary v2.0.0（原「总结助手」；v1.x 为二级总结功能，v2.0.0 加入聊天窗口：第 3 步）
 // 达到阈值提醒 → 生成总结（优先酒馆助手 generateRaw）→ 可编辑弹窗 → 确认后写入世界书（复制模板条目）→ 隐藏已总结楼层
 
 const MODULE = 'summary_helper';
@@ -6,6 +6,15 @@ const SKIP_FLOORS = 10; // “跳过本轮”后，再过多少层才重新提�
 
 const DEFAULT_PROMPT =
     '请把以下对话整理成剧情总结：用第三人称、过去时，按时间顺序记录关键事件、人物关系与情绪变化、已确定的设定与约定、尚未解决的线索。保持客观简洁，人名与称呼与原文一致。';
+
+const DEFAULT_CHAT_PROMPT =
+    '你是协助整理 SillyTavern 世界书的助手。用户会提供若干世界书的条目（带书名与 uid）和自己整理好的资料，请与用户讨论如何拆分、归类、改写，并按用户的要求给出内容。';
+
+const DEFAULT_CHAT_PROPOSAL_PROMPT =
+    '需要新建或修改世界书条目时，在回复里附一个 ```json 代码块，内容是数组，每个元素包含：book（书名，取自上面出现过的某本）、action（update 或 create）、uid（update 时填该书里已有条目的 uid 数字）、title、type（blue 常驻 或 green 关键词触发）、keys（触发词字符串数组，绿灯必填）、content（条目全文）。用户只是讨论时用普通文字回复；用户要条目时再附代码块。';
+
+const DEFAULT_CHAT_SUM_PROMPT =
+    '把下面的聊天整理成一份摘要，供之后接着聊时衔接使用：记录用户的目标与已达成的决定、已拆分或改写的世界书条目（含书名、uid、标题和要点）、尚未解决的问题与待办。用第三人称、简洁客观；若给出了此前的摘要，把它的有效内容合并进来。';
 
 const DEFAULTS = Object.freeze({
     enabled: true,
@@ -23,6 +32,12 @@ const DEFAULTS = Object.freeze({
     apiProfileId: '', // 额外 API 下选的“连接配置”id；空则用下面手动填的
     apiProfileModel: '', // 选了连接配置时覆盖其模型；空则用配置自带的
     apiMaxTokens: 4096, // 额外 API（连接配置或手动）的最大输出 token
+    chatSystemPrompt: DEFAULT_CHAT_PROMPT, // 聊天窗口的系统提示词
+    chatProposalPrompt: DEFAULT_CHAT_PROPOSAL_PROMPT, // 告诉模型怎样给出世界书修改提议
+    chatMaxTokens: 60000, // 聊天上下文上限（token），0 = 不限制
+    chatAutoCompress: true, // 超过上限时自动压缩较早的聊天
+    chatKeepLast: 4, // 压缩时至少保留最近几条消息
+    chatSumPrompt: DEFAULT_CHAT_SUM_PROMPT, // 摘要提示词
 });
 
 const API_SOURCES = ['openai', 'claude', 'openrouter', 'makersuite', 'vertexai', 'azure_openai', 'custom', 'deepseek', 'xai'];
@@ -2649,6 +2664,92 @@ function buildPanel() {
               </div>
             </div>
           </div>
+          <div class="inline-drawer shelper-l2">
+            <div class="inline-drawer-toggle inline-drawer-header">
+              <b>聊天窗口（整理世界书）</b>
+              <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+            </div>
+            <div class="inline-drawer-content">
+              <div class="shelper-status">聊天用的 API 与上面「生成总结用的 API」相同；聊天记录存在这个浏览器里，可在窗口的「历史」里导出。</div>
+              <div class="shelper-row">
+                <div id="shelper_chat_open" class="menu_button">打开聊天窗口</div>
+              </div>
+              <label class="shelper-field">
+                <span>聊天系统提示词</span>
+                <textarea id="shelper_chat_prompt" class="text_pole shelper-prompt" rows="6"></textarea>
+              </label>
+              <div class="shelper-row">
+                <div id="shelper_chat_prompt_reset" class="menu_button">恢复默认提示词</div>
+              </div>
+              <label class="shelper-field">
+                <span>世界书修改提议的格式说明（接在系统提示词后面一起发给模型）</span>
+                <textarea id="shelper_chat_proposal" class="text_pole shelper-prompt" rows="6"></textarea>
+              </label>
+              <div class="shelper-row">
+                <div id="shelper_chat_proposal_reset" class="menu_button">恢复默认格式说明</div>
+              </div>
+              <label class="shelper-field">
+                <span>上下文上限（token；0 = 不限制。统计系统提示词、摘要、世界书和未压缩的聊天）</span>
+                <input type="number" id="shelper_chat_max" class="text_pole" min="0" step="1000">
+              </label>
+              <label class="checkbox_label">
+                <input type="checkbox" id="shelper_chat_auto">
+                <span>超过上限时自动压缩较早的聊天（先弹出摘要给你看、可修改）</span>
+              </label>
+              <label class="shelper-field">
+                <span>压缩时至少保留最近几条消息（一问一答算两条）</span>
+                <input type="number" id="shelper_chat_keep" class="text_pole" min="0" step="1">
+              </label>
+              <label class="shelper-field">
+                <span>摘要提示词</span>
+                <textarea id="shelper_chat_sumprompt" class="text_pole shelper-prompt" rows="6"></textarea>
+              </label>
+              <div class="shelper-row">
+                <div id="shelper_chat_sumprompt_reset" class="menu_button">恢复默认摘要提示词</div>
+              </div>
+              <label class="shelper-field">
+                <span>摘要用的 API</span>
+                <select id="shelper_sum_mode" class="text_pole">
+                  <option value="same">和聊天相同</option>
+                  <option value="current">当前连接</option>
+                  <option value="profile">连接配置</option>
+                  <option value="manual">手动填写</option>
+                </select>
+              </label>
+              <div id="shelper_sum_profilebox" style="display:none">
+                <label class="shelper-field">
+                  <span>连接配置</span>
+                  <select id="shelper_sum_profile" class="text_pole"></select>
+                </label>
+                <label class="shelper-field">
+                  <span>模型（留空 = 用所选配置自带的模型）</span>
+                  <input type="text" id="shelper_sum_pmodel" class="text_pole">
+                </label>
+              </div>
+              <div id="shelper_sum_manualbox" style="display:none">
+                <label class="shelper-field">
+                  <span>API 地址</span>
+                  <input type="text" id="shelper_sum_url" class="text_pole" placeholder="https://.../v1">
+                </label>
+                <label class="shelper-field">
+                  <span>API Key</span>
+                  <input type="password" id="shelper_sum_key" class="text_pole" autocomplete="off">
+                </label>
+                <label class="shelper-field">
+                  <span>来源类型</span>
+                  <select id="shelper_sum_source" class="text_pole"></select>
+                </label>
+                <label class="shelper-field">
+                  <span>模型</span>
+                  <input type="text" id="shelper_sum_model" class="text_pole">
+                </label>
+              </div>
+              <label class="shelper-field" id="shelper_sum_maxbox" style="display:none">
+                <span>摘要最大输出 token</span>
+                <input type="number" id="shelper_sum_max" class="text_pole" min="256" step="256">
+              </label>
+            </div>
+          </div>
           <div id="shelper_status" class="shelper-status"></div>
         </div>
       </div>
@@ -2821,6 +2922,110 @@ function buildPanel() {
     $('#shelper_batch').on('click', () => startBatch());
     bindL2Panel();
     renderL2();
+    $('#shelper_chat_prompt').val(s.chatSystemPrompt).on('input', function () {
+        s.chatSystemPrompt = String($(this).val());
+        saveSettings();
+        scheduleChatTokens();
+    });
+    $('#shelper_chat_prompt_reset').on('click', () => {
+        s.chatSystemPrompt = DEFAULT_CHAT_PROMPT;
+        $('#shelper_chat_prompt').val(DEFAULT_CHAT_PROMPT);
+        saveSettings();
+        scheduleChatTokens();
+    });
+    $('#shelper_chat_proposal').val(s.chatProposalPrompt).on('input', function () {
+        s.chatProposalPrompt = String($(this).val());
+        saveSettings();
+        scheduleChatTokens();
+    });
+    $('#shelper_chat_proposal_reset').on('click', () => {
+        s.chatProposalPrompt = DEFAULT_CHAT_PROPOSAL_PROMPT;
+        $('#shelper_chat_proposal').val(DEFAULT_CHAT_PROPOSAL_PROMPT);
+        saveSettings();
+        scheduleChatTokens();
+    });
+    const posInt = (v) => {
+        const n = parseInt(v, 10);
+        return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+    $('#shelper_chat_max').val(s.chatMaxTokens).on('input', function () {
+        const n = posInt($(this).val());
+        if (n === null) return;
+        s.chatMaxTokens = n;
+        saveSettings();
+        scheduleChatTokens();
+    });
+    $('#shelper_chat_auto').prop('checked', s.chatAutoCompress).on('change', function () {
+        s.chatAutoCompress = $(this).prop('checked');
+        saveSettings();
+    });
+    $('#shelper_chat_keep').val(s.chatKeepLast).on('input', function () {
+        const n = posInt($(this).val());
+        if (n === null) return;
+        s.chatKeepLast = n;
+        saveSettings();
+    });
+    $('#shelper_chat_sumprompt').val(s.chatSumPrompt).on('input', function () {
+        s.chatSumPrompt = String($(this).val());
+        saveSettings();
+    });
+    $('#shelper_chat_sumprompt_reset').on('click', () => {
+        s.chatSumPrompt = DEFAULT_CHAT_SUM_PROMPT;
+        $('#shelper_chat_sumprompt').val(DEFAULT_CHAT_SUM_PROMPT);
+        saveSettings();
+    });
+    const sum = getChatSum();
+    const syncSumBoxes = () => {
+        $('#shelper_sum_profilebox').toggle(sum.mode === 'profile');
+        $('#shelper_sum_manualbox').toggle(sum.mode === 'manual');
+        $('#shelper_sum_maxbox').toggle(sum.mode !== 'same');
+    };
+    const loadSumProfiles = () => {
+        const profiles = getProfiles();
+        const options = [['', profiles.length ? '（请选择）' : '（没找到连接配置）'], ...profiles.map((p) => [p.id, p.name || p.id])];
+        if (sum.profileId && !profiles.some((p) => p.id === sum.profileId)) options.push([sum.profileId, '（所选配置已不存在）']);
+        fillSelect($('#shelper_sum_profile'), options, sum.profileId);
+    };
+    fillSelect($('#shelper_sum_source'), API_SOURCES.map((x) => [x, x]), sum.source);
+    $('#shelper_sum_mode').val(sum.mode).on('change', function () {
+        sum.mode = String($(this).val());
+        saveSettings();
+        if (sum.mode === 'profile') loadSumProfiles();
+        syncSumBoxes();
+    });
+    $('#shelper_sum_profile').on('change', function () {
+        sum.profileId = String($(this).val() || '');
+        saveSettings();
+    });
+    $('#shelper_sum_pmodel').val(sum.profileModel).on('input', function () {
+        sum.profileModel = String($(this).val());
+        saveSettings();
+    });
+    $('#shelper_sum_url').val(sum.url).on('input', function () {
+        sum.url = String($(this).val());
+        saveSettings();
+    });
+    $('#shelper_sum_key').val(sum.key).on('input', function () {
+        sum.key = String($(this).val());
+        saveSettings();
+    });
+    $('#shelper_sum_source').on('change', function () {
+        sum.source = String($(this).val());
+        saveSettings();
+    });
+    $('#shelper_sum_model').val(sum.model).on('input', function () {
+        sum.model = String($(this).val());
+        saveSettings();
+    });
+    $('#shelper_sum_max').val(sum.maxTokens).on('input', function () {
+        const n = parseInt($(this).val(), 10);
+        if (!Number.isFinite(n) || n <= 0) return;
+        sum.maxTokens = n;
+        saveSettings();
+    });
+    loadSumProfiles();
+    syncSumBoxes();
+    $('#shelper_chat_open').on('click', () => openChatWindow());
     $('#shelper_clear').on('click', async () => {
         if (!window.confirm('清空本聊天已保存的总结、草稿和进度？')) return;
         const meta = getMeta();
@@ -2833,9 +3038,1505 @@ function buildPanel() {
     });
 }
 
+/* ---------------- 聊天窗口（v2.0.0 第 1 步：窗口、世界书开关、聊天记录） ---------------- */
+
+const CHAT_DB_NAME = 'shelper_chat';
+const CHAT_STORE = 'chats';
+
+const chatMem = new Map(); // 聊天 id → 聊天
+const chatBookCache = new Map(); // 书名 → 条目（打开窗口、点刷新、每次发送前会重读）
+const chatDrafts = new Map(); // 聊天 id → 输入框里还没发的文字
+let chatDbP = null;
+let chatLoaded = false;
+let chatDbWarned = false;
+let chatCur = null; // 当前聊天
+let chatUi = null; // 窗口元素
+let chatBusy = false;
+let chatBusyLabel = '';
+let chatAbort = null;
+let chatGenId = '';
+let chatTokTimer = null;
+let chatTokSeq = 0;
+
+const cEl = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+};
+
+const cBtn = (label, onClick, cls = '') => {
+    const b = cEl('div', 'shelper-cbtn' + (cls ? ` ${cls}` : ''), label);
+    b.addEventListener('click', onClick);
+    return b;
+};
+
+/* ---- 存储：浏览器 IndexedDB（聊天记录较大，不放进酒馆设置） ---- */
+
+function chatDb() {
+    if (!chatDbP) {
+        chatDbP = new Promise((resolve) => {
+            try {
+                if (!globalThis.indexedDB) return resolve(null);
+                const req = indexedDB.open(CHAT_DB_NAME, 1);
+                req.onupgradeneeded = () => {
+                    if (!req.result.objectStoreNames.contains(CHAT_STORE)) req.result.createObjectStore(CHAT_STORE, { keyPath: 'id' });
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => resolve(null);
+                req.onblocked = () => resolve(null);
+            } catch (err) {
+                console.warn('[总结助手] 打开聊天存储失败', err);
+                resolve(null);
+            }
+        });
+    }
+    return chatDbP;
+}
+
+async function chatTx(mode, fn) {
+    const db = await chatDb();
+    if (!db) return null;
+    return await new Promise((resolve, reject) => {
+        const tx = db.transaction(CHAT_STORE, mode);
+        const req = fn(tx.objectStore(CHAT_STORE));
+        tx.oncomplete = () => resolve(req ? req.result : null);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+    });
+}
+
+function warnChatDb() {
+    if (chatDbWarned) return;
+    chatDbWarned = true;
+    toastr.warning('浏览器存储不可用，聊天记录只在本次页面有效', '总结助手');
+}
+
+async function chatLoadAll() {
+    if (chatLoaded) return;
+    chatLoaded = true;
+    try {
+        if (!(await chatDb())) return warnChatDb();
+        const all = await chatTx('readonly', (st) => st.getAll());
+        for (const c of all || []) {
+            if (c && c.id && Array.isArray(c.messages)) {
+                if (!c.books || typeof c.books !== 'object') c.books = {};
+                chatMem.set(c.id, c);
+            }
+        }
+    } catch (err) {
+        console.warn('[总结助手] 读取聊天记录失败', err);
+        warnChatDb();
+    }
+}
+
+// 空聊天不保存；touch = false 时不改“最近更新时间”（只是改了世界书开关）
+async function chatSave(c, { touch = true } = {}) {
+    if (touch) c.updatedAt = Date.now();
+    if (!c.messages.length && !c.summary) {
+        if (chatMem.has(c.id)) await chatRemove(c.id);
+        return;
+    }
+    chatMem.set(c.id, c);
+    const cfg = getSettings();
+    if (!cfg.chatLast || typeof cfg.chatLast !== 'object') cfg.chatLast = {};
+    if (cfg.chatLast[c.presetId || '_'] !== c.id) {
+        cfg.chatLast[c.presetId || '_'] = c.id;
+        saveSettings();
+    }
+    try {
+        if (!(await chatDb())) return warnChatDb();
+        await chatTx('readwrite', (st) => st.put(JSON.parse(JSON.stringify(c))));
+    } catch (err) {
+        console.error('[总结助手] 保存聊天记录失败', err);
+        toastr.error('保存聊天记录失败，详情见控制台', '总结助手');
+    }
+}
+
+async function chatRemove(id) {
+    chatMem.delete(id);
+    try {
+        await chatTx('readwrite', (st) => st.delete(id));
+    } catch (err) {
+        console.error('[总结助手] 删除聊天记录失败', err);
+    }
+}
+
+/* ---- 聊天对象 ---- */
+
+const chatPresetKey = () => getActivePreset()?.id || '';
+
+function chatDefaultBooks() {
+    const p = getActivePreset();
+    const books = {};
+    for (const n of [p?.sourceBook, p?.targetBook]) if (n) books[n] = { on: true, excluded: [] };
+    return books;
+}
+
+function chatNew(prev) {
+    const books = prev?.books ? JSON.parse(JSON.stringify(prev.books)) : chatDefaultBooks();
+    const now = Date.now();
+    return { id: newPresetId(), presetId: chatPresetKey(), title: '', createdAt: now, updatedAt: now, messages: [], books, summary: '' };
+}
+
+function chatLatestOf(presetId) {
+    return [...chatMem.values()].filter((c) => c.presetId === presetId).sort((a, b) => b.updatedAt - a.updatedAt)[0] || null;
+}
+
+function chatPickInitial() {
+    const key = chatPresetKey();
+    const last = getSettings().chatLast?.[key || '_'];
+    const c = chatMem.get(last);
+    if (c && c.presetId === key) return c;
+    const latest = chatLatestOf(key);
+    return latest || chatNew(null);
+}
+
+function chatTitle(c) {
+    if (c.title) return c.title;
+    const first = c.messages.find((m) => m.role === 'user');
+    const t = first ? first.content.replace(/\s+/g, ' ').trim().slice(0, 24) : '';
+    return t || '新聊天';
+}
+
+/* ---- 世界书内容 ---- */
+
+async function readChatBook(name, fresh) {
+    if (!fresh && chatBookCache.has(name)) return chatBookCache.get(name);
+    const entries = await readBookEntries(name, '世界书');
+    chatBookCache.set(name, entries);
+    return entries;
+}
+
+const chatSelectedEntries = (c, name, entries) => {
+    const ex = new Set(c.books[name]?.excluded || []);
+    return entries.filter((e) => !ex.has(e.uid));
+};
+
+function chatEntryText(e) {
+    const keys = e.strategy?.type === 'selective' && Array.isArray(e.strategy?.keys) && e.strategy.keys.length ? `\n触发词：${e.strategy.keys.join('、')}` : '';
+    const off = e.enabled === false ? ' · 已关闭' : '';
+    return `===== uid=${e.uid} · ${lightLabel(e)}${off} · ${entryTitle(e)} =====${keys}\n${String(e.content ?? '').trim()}`;
+}
+
+// 把启用的书（和每本书里勾选的条目）拼成发给模型的文字
+async function buildBooksBlock(c, { fresh = false, quiet = false } = {}) {
+    const parts = [];
+    for (const [name, cfg] of Object.entries(c.books)) {
+        if (!cfg?.on) continue;
+        let entries;
+        try {
+            entries = await readChatBook(name, fresh);
+        } catch (err) {
+            if (!quiet) toastr.warning(String(err?.message || err), '总结助手');
+            continue;
+        }
+        const list = chatSelectedEntries(c, name, entries);
+        parts.push(`【世界书：${name}】共 ${list.length} 条${list.length ? '\n\n' + list.map(chatEntryText).join('\n\n') : ''}`);
+    }
+    return parts.join('\n\n');
+}
+
+function scheduleChatTokens() {
+    clearTimeout(chatTokTimer);
+    chatTokTimer = setTimeout(updateChatTokens, 300);
+}
+
+async function updateChatTokens() {
+    if (!chatUi || !chatCur) return;
+    const seq = ++chatTokSeq;
+    const c = chatCur;
+    try {
+        const { total, bookTok } = await chatCountTokens(c);
+        if (seq !== chatTokSeq || !chatUi) return;
+        const limit = Number(getSettings().chatMaxTokens);
+        chatUi.info.textContent = `下次发送的上下文约 ${total} token${limit > 0 ? ` / 上限 ${limit}` : ''}（其中世界书约 ${bookTok}）`;
+        chatUi.info.classList.toggle('over', limit > 0 && total > limit);
+    } catch (err) {
+        console.warn('[总结助手] 统计聊天 token 失败', err);
+        if (chatUi) chatUi.info.textContent = '';
+    }
+}
+
+/* ---- 调用模型：多轮消息（配置可传入，第 3 步的“总结 API”会用） ---- */
+
+async function callNativeMessages(messages) {
+    const gen = SillyTavern.getContext().generateRaw;
+    const sys = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
+    const rest = messages.filter((m) => m.role !== 'system');
+    try {
+        const r = await gen({ prompt: rest, systemPrompt: sys });
+        if (typeof r === 'string' && r.trim()) return r;
+    } catch (err) {
+        console.warn('[总结助手] 原生生成不接受多轮消息，改成合并文字', err);
+    }
+    const flat = rest.map((m) => `${m.role === 'user' ? '用户' : '助手'}：${m.content}`).join('\n\n') + '\n\n助手：';
+    return await callNativeRaw(flat, sys);
+}
+
+async function callMessages(messages, generationId, signal, cfg = getSettings()) {
+    const th = getTH();
+    const maxTok = Number.isFinite(cfg.apiMaxTokens) && cfg.apiMaxTokens > 0 ? cfg.apiMaxTokens : DEFAULTS.apiMaxTokens;
+    if (cfg.apiMode === 'custom' && cfg.apiProfileId) {
+        const svc = SillyTavern.getContext().ConnectionManagerRequestService;
+        if (!svc?.sendRequest) throw new Error('没找到酒馆的连接配置请求服务（需要启用 Connection Manager 扩展）');
+        if (!getProfiles().some((p) => p.id === cfg.apiProfileId)) throw new Error('所选的连接配置已不存在，请重新选择');
+        const model = String(cfg.apiProfileModel || '').trim();
+        const result = await svc.sendRequest(cfg.apiProfileId, messages, maxTok, { signal }, model ? { model } : undefined);
+        return typeof result === 'string' ? result : (result?.content ?? '');
+    }
+    if (cfg.apiMode === 'custom') {
+        if (!th) throw new Error('额外 API 需要酒馆助手，当前没检测到');
+        if (!String(cfg.apiUrl || '').trim() || !String(cfg.apiModel || '').trim()) throw new Error('额外 API 还没填完整（需要地址和模型）');
+    }
+    if (th) {
+        const config = { generation_id: generationId, should_silence: true, ordered_prompts: messages };
+        if (cfg.apiMode === 'custom') {
+            config.custom_api = {
+                apiurl: String(cfg.apiUrl).trim(),
+                key: String(cfg.apiKey || '').trim(),
+                model: String(cfg.apiModel).trim(),
+                source: cfg.apiSource,
+                max_tokens: maxTok,
+            };
+        }
+        const result = await th.generateRaw(config);
+        return typeof result === 'string' ? result : (result?.content ?? '');
+    }
+    return await callNativeMessages(messages);
+}
+
+/* ---- 发送、停止、重新生成 ---- */
+
+async function chatGenerate() {
+    if (chatBusy || !chatCur) return;
+    const c = chatCur;
+    chatBusy = true;
+    const id = `shelper_chat_${Date.now()}`;
+    chatGenId = id;
+    const ac = new AbortController();
+    chatAbort = ac;
+    renderChat('bottom');
+    try {
+        if (!(await chatEnsureRoom(c, ac, id))) return;
+        const block = await buildBooksBlock(c, { fresh: true });
+        const sys = chatSysText(block, c);
+        const messages = [...(sys ? [{ role: 'system', content: sys }] : []), ...chatActiveMsgs(c).map((m) => ({ role: m.role, content: m.content }))];
+        const out = String((await callMessages(messages, id, ac.signal)) ?? '').trim();
+        if (ac.signal.aborted) return;
+        if (!out) throw new Error('模型返回了空内容');
+        c.messages.push({ id: newPresetId(), role: 'assistant', content: out, time: Date.now() });
+        await chatSave(c);
+    } catch (err) {
+        if (!ac.signal.aborted) {
+            console.error('[总结助手] 聊天生成失败', err);
+            toastr.error(`生成失败：${err?.message || err}`, '总结助手');
+        }
+    } finally {
+        chatBusy = false;
+        chatAbort = null;
+        chatBusyLabel = '';
+        renderChat('bottom');
+        scheduleChatTokens();
+    }
+}
+
+function chatStop() {
+    if (!chatAbort) return;
+    chatAbort.abort();
+    try {
+        getTH()?.stopGenerationById?.(chatGenId);
+    } catch (err) {
+        console.warn('[总结助手] 停止生成失败', err);
+    }
+}
+
+async function chatSend() {
+    if (!chatUi || !chatCur) return;
+    if (chatBusy) return chatStop();
+    const text = chatUi.input.value.trim();
+    if (!text) return;
+    const c = chatCur;
+    c.messages.push({ id: newPresetId(), role: 'user', content: text, time: Date.now() });
+    chatUi.input.value = '';
+    chatDrafts.delete(c.id);
+    await chatSave(c);
+    chatGenerate();
+}
+
+async function chatRegenerate() {
+    if (chatBusy || !chatCur) return;
+    const c = chatCur;
+    if (c.messages.at(-1)?.role === 'assistant') c.messages.pop();
+    if (!c.messages.length) return renderChat();
+    await chatSave(c);
+    chatGenerate();
+}
+
+/* ---- 消息操作 ---- */
+
+function copyViaTextarea(text) {
+    const ta = cEl('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;opacity:0;top:0;left:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+        ok = document.execCommand('copy');
+    } catch (err) {
+        console.warn('[总结助手] 复制失败', err);
+    }
+    ta.remove();
+    return ok;
+}
+
+async function copyText(text) {
+    if (navigator.clipboard?.writeText && window.isSecureContext) {
+        try {
+            await navigator.clipboard.writeText(text);
+            return true;
+        } catch (err) {
+            console.warn('[总结助手] 剪贴板写入失败，改用备用方式', err);
+        }
+    }
+    return copyViaTextarea(text);
+}
+
+const chatBusyHint = () => toastr.info('正在生成，先停止或等它完成', '总结助手');
+
+async function chatEditMsg(m) {
+    if (chatBusy) return chatBusyHint();
+    const r = await openModal({
+        heading: m.role === 'user' ? '编辑你的消息' : '编辑模型的回复',
+        fields: [{ key: 'text', label: '内容', type: 'textarea', value: m.content, rows: 14, grow: true }],
+        buttons: [
+            { id: 'ok', label: '保存', primary: true },
+            { id: 'cancel', label: '取消' },
+        ],
+        escapeId: 'cancel',
+    });
+    if (r.id !== 'ok') return;
+    const t = r.values.text.trim();
+    if (!t) return toastr.warning('内容不能为空', '总结助手');
+    m.content = t;
+    await chatSave(chatCur);
+    renderChat();
+    scheduleChatTokens();
+}
+
+async function chatDeleteMsg(m) {
+    if (chatBusy) return chatBusyHint();
+    const r = await openModal({
+        heading: '删除这条消息？',
+        buttons: [
+            { id: 'del', label: '删除', primary: true },
+            { id: 'cancel', label: '取消' },
+        ],
+        escapeId: 'cancel',
+    });
+    if (r.id !== 'del') return;
+    chatCur.messages = chatCur.messages.filter((x) => x !== m);
+    await chatSave(chatCur);
+    renderChat();
+    scheduleChatTokens();
+}
+
+function makeChatBubble(m, index) {
+    const last = index === chatCur.messages.length - 1;
+    const wrap = cEl('div', `shelper-msg ${m.role}${m.inSummary ? ' in-summary' : ''}`);
+    wrap.append(cEl('div', 'shelper-msg-role', (m.role === 'user' ? '你' : '模型') + (m.inSummary ? '（已压缩进摘要，不再发给模型）' : '')), cEl('div', 'shelper-msg-text', m.content));
+    if (m.role === 'assistant') {
+        const pb = makeProposalBar(m);
+        if (pb) wrap.appendChild(pb);
+    }
+    const acts = cEl('div', 'shelper-msg-acts');
+    acts.append(
+        cBtn('复制', async () => {
+            const ok = await copyText(m.content);
+            if (ok) toastr.success('已复制', '总结助手');
+            else toastr.warning('复制失败，可以长按文字手动复制', '总结助手');
+        }),
+        cBtn('编辑', () => chatEditMsg(m)),
+        cBtn('删除', () => chatDeleteMsg(m)),
+    );
+    if (last && !chatBusy) acts.append(cBtn(m.role === 'assistant' ? '重新生成' : '重新发送', () => chatRegenerate()));
+    wrap.appendChild(acts);
+    return wrap;
+}
+
+function renderChat(scroll = 'keep') {
+    if (!chatUi || !chatCur) return;
+    const box = chatUi.msgs;
+    const top = box.scrollTop;
+    box.replaceChildren();
+    chatUi.title.textContent = chatTitle(chatCur);
+    if (!chatCur.messages.length && !chatCur.summary && !chatBusy) {
+        box.appendChild(cEl('div', 'shelper-chat-empty', '先在上方点开「世界书」，选好要让模型读的书；再把整理好的资料或想法发给模型。'));
+    }
+    if (chatCur.summary) box.appendChild(makeSummaryCard(chatCur));
+    chatCur.messages.forEach((m, i) => box.appendChild(makeChatBubble(m, i)));
+    if (chatBusy) box.appendChild(cEl('div', 'shelper-msg assistant busy', chatBusyLabel || '模型生成中…'));
+    box.scrollTop = scroll === 'bottom' ? box.scrollHeight : top;
+    chatUi.send.textContent = chatBusy ? '停止' : '发送';
+    chatUi.send.classList.toggle('stop', chatBusy);
+}
+
+/* ---- 世界书开关 ---- */
+
+function updateChatBooksBar() {
+    if (!chatUi || !chatCur) return;
+    const on = Object.entries(chatCur.books).filter(([, cfg]) => cfg?.on);
+    let total = 0;
+    for (const [name] of on) {
+        const entries = chatBookCache.get(name);
+        if (entries) total += chatSelectedEntries(chatCur, name, entries).length;
+    }
+    chatUi.booksText.textContent = on.length ? `世界书：已启用 ${on.length} 本` + (total ? `（共 ${total} 条）` : '') : '世界书：未启用（点开选择）';
+}
+
+async function toggleChatBook(name) {
+    const c = chatCur;
+    const cfg = c.books[name] || (c.books[name] = { on: false, excluded: [] });
+    cfg.on = !cfg.on;
+    await chatSave(c, { touch: false });
+    renderChatBooks();
+    updateChatBooksBar();
+    scheduleChatTokens();
+    if (cfg.on) {
+        try {
+            await readChatBook(name, true);
+        } catch (err) {
+            toastr.warning(String(err?.message || err), '总结助手');
+        }
+        if (chatCur === c) {
+            renderChatBooks();
+            updateChatBooksBar();
+            scheduleChatTokens();
+        }
+    }
+}
+
+// 勾选要带上的条目；返回被排除的 uid 列表，取消返回 null
+async function pickChatEntries(name) {
+    let entries;
+    try {
+        entries = await readChatBook(name, true);
+    } catch (err) {
+        toastr.warning(String(err?.message || err), '总结助手');
+        return null;
+    }
+    const ex = new Set(chatCur.books[name]?.excluded || []);
+    return await new Promise((resolve) => {
+        const overlay = cEl('div', 'shelper-overlay');
+        const box = cEl('div', 'shelper-modal');
+        box.appendChild(cEl('div', 'shelper-modal-title', `选择要让模型读的条目：${name}`));
+        const body = cEl('div', 'shelper-modal-body');
+        const summary = cEl('div', 'shelper-sel-summary');
+        const rows = [];
+        const update = () => {
+            const n = rows.filter((r) => r.cb.checked).length;
+            const chars = rows.filter((r) => r.cb.checked).reduce((s, r) => s + entryLen(r.entry), 0);
+            summary.textContent = `已选 ${n} / ${rows.length} 条，约 ${chars} 字`;
+        };
+        const list = cEl('div', 'shelper-sel-list tall');
+        for (const e of entries) {
+            const r = makeSelectRow(e, !ex.has(e.uid), `${lightLabel(e)}${e.enabled === false ? ' · 已关闭' : ''} · ${entryLen(e)} 字`, update);
+            rows.push(r);
+            list.appendChild(r.row);
+        }
+        if (!entries.length) list.textContent = '（这本书里还没有条目）';
+        const tools = cEl('div', 'shelper-row-grid');
+        tools.append(
+            makeToolBtn('全选', () => {
+                rows.forEach((r) => (r.cb.checked = true));
+                update();
+            }),
+            makeToolBtn('反选', () => {
+                rows.forEach((r) => (r.cb.checked = !r.cb.checked));
+                update();
+            }),
+            makeToolBtn('只选已启用的', () => {
+                rows.forEach((r) => (r.cb.checked = r.entry.enabled !== false));
+                update();
+            }),
+            makeToolBtn('只选已关闭的', () => {
+                rows.forEach((r) => (r.cb.checked = r.entry.enabled === false));
+                update();
+            }),
+        );
+        body.append(tools, list);
+        const bar = cEl('div', 'shelper-modal-buttons');
+        const finish = (result) => {
+            overlay.remove();
+            resolve(result);
+        };
+        const ok = makeToolBtn('确定', () => finish(rows.filter((r) => !r.cb.checked).map((r) => r.entry.uid)));
+        ok.classList.add('shelper-primary');
+        bar.append(ok, makeToolBtn('取消', () => finish(null)));
+        box.append(body, summary, bar);
+        overlay.appendChild(box);
+        document.body.appendChild(overlay);
+        update();
+    });
+}
+
+function renderChatBooks() {
+    if (!chatUi || !chatCur) return;
+    const list = chatUi.books;
+    list.replaceChildren();
+    const getNames = getTHApi('getWorldbookNames');
+    if (!getNames) {
+        list.appendChild(cEl('div', 'shelper-sel-meta', '没检测到酒馆助手，读不到世界书'));
+        return;
+    }
+    const filter = chatUi.filter.value.trim().toLowerCase();
+    const names = getNames();
+    const all = [...names, ...Object.keys(chatCur.books).filter((n) => !names.includes(n))];
+    const shown = all.filter((n) => !filter || n.toLowerCase().includes(filter));
+    if (!shown.length) list.appendChild(cEl('div', 'shelper-sel-meta', all.length ? '（没有匹配的世界书）' : '（酒馆里还没有世界书）'));
+    for (const name of shown) {
+        const cfg = chatCur.books[name];
+        const on = !!cfg?.on;
+        const missing = !names.includes(name);
+        const row = cEl('div', 'shelper-book-row' + (on ? ' on' : ''));
+        const mark = cEl('div', 'shelper-book-mark', on ? '✓' : '');
+        const main = cEl('div', 'shelper-book-main');
+        main.appendChild(cEl('div', 'shelper-sel-title', missing ? `${name}（已不存在）` : name));
+        const entries = chatBookCache.get(name);
+        if (on && entries) main.appendChild(cEl('div', 'shelper-sel-meta', `带上 ${chatSelectedEntries(chatCur, name, entries).length} / ${entries.length} 条`));
+        row.append(mark, main);
+        if (on && !missing) {
+            row.appendChild(
+                cBtn('条目', async (ev) => {
+                    ev.stopPropagation();
+                    const c = chatCur;
+                    const ex = await pickChatEntries(name);
+                    if (ex === null || chatCur !== c) return;
+                    c.books[name].excluded = ex;
+                    await chatSave(c, { touch: false });
+                    renderChatBooks();
+                    updateChatBooksBar();
+                    scheduleChatTokens();
+                }),
+            );
+        }
+        row.addEventListener('click', () => toggleChatBook(name));
+        list.appendChild(row);
+    }
+}
+
+/* ---- 历史、新建 ---- */
+
+async function chatSwitchTo(c) {
+    if (!chatUi) return;
+    if (chatCur) chatDrafts.set(chatCur.id, chatUi.input.value);
+    chatCur = c;
+    chatUi.input.value = chatDrafts.get(c.id) || '';
+    if (c.messages.length || c.summary) {
+        const cfg = getSettings();
+        if (!cfg.chatLast || typeof cfg.chatLast !== 'object') cfg.chatLast = {};
+        cfg.chatLast[c.presetId || '_'] = c.id;
+        saveSettings();
+    }
+    renderChat('bottom');
+    renderChatBooks();
+    updateChatBooksBar();
+    scheduleChatTokens();
+}
+
+async function openChatHistory() {
+    if (chatBusy) return chatBusyHint();
+    await chatLoadAll();
+    const overlay = cEl('div', 'shelper-overlay');
+    const box = cEl('div', 'shelper-modal');
+    box.appendChild(cEl('div', 'shelper-modal-title', '聊天历史'));
+    const body = cEl('div', 'shelper-modal-body');
+    const allRow = cEl('label', 'shelper-modal-field shelper-modal-check');
+    const allCb = cEl('input');
+    allCb.type = 'checkbox';
+    allRow.append(allCb, cEl('span', null, '显示所有预设的聊天（默认只显示当前预设的）'));
+    const list = cEl('div', 'shelper-chat-hist');
+    const close = () => overlay.remove();
+    const presetName = (c) => getL2().presets.find((p) => p.id === c.presetId)?.name || (c.presetId ? '（预设已删除）' : '无预设');
+
+    const render = () => {
+        list.replaceChildren();
+        const key = chatPresetKey();
+        const items = [...chatMem.values()].filter((c) => allCb.checked || c.presetId === key).sort((a, b) => b.updatedAt - a.updatedAt);
+        if (!items.length) list.appendChild(cEl('div', 'shelper-sel-meta', '（这里还没有保存的聊天）'));
+        for (const c of items) {
+            const item = cEl('div', 'shelper-card');
+            item.appendChild(cEl('div', 'shelper-sel-title', chatTitle(c) + (c.id === chatCur?.id ? '（当前）' : '')));
+            item.appendChild(cEl('div', 'shelper-sel-meta', `${fmtTime(c.updatedAt)} · ${c.messages.length} 条消息 · ${presetName(c)}`));
+            const acts = cEl('div', 'shelper-msg-acts');
+            acts.append(
+                cBtn('打开', async () => {
+                    close();
+                    if (c.id !== chatCur?.id) await chatSwitchTo(c);
+                }),
+                cBtn('重命名', async () => {
+                    const r = await openModal({
+                        heading: '重命名聊天',
+                        fields: [{ key: 'name', label: '名称（留空 = 用第一条消息做标题）', type: 'input', value: c.title || '' }],
+                        buttons: [
+                            { id: 'ok', label: '确定', primary: true },
+                            { id: 'cancel', label: '取消' },
+                        ],
+                        escapeId: 'cancel',
+                    });
+                    if (r.id !== 'ok') return;
+                    c.title = r.values.name.trim();
+                    await chatSave(c, { touch: false });
+                    if (chatUi && chatCur === c) chatUi.title.textContent = chatTitle(c);
+                    render();
+                }),
+                cBtn('导出', () => downloadText(`聊天-${chatTitle(c).replace(/[\\/:*?"<>|]/g, '_')}.json`, JSON.stringify(c, null, 2))),
+                cBtn('删除', async () => {
+                    const r = await openModal({
+                        heading: '删除这个聊天？',
+                        message: `「${chatTitle(c)}」删除后无法恢复（可以先导出）。`,
+                        buttons: [
+                            { id: 'del', label: '删除', primary: true },
+                            { id: 'cancel', label: '取消' },
+                        ],
+                        escapeId: 'cancel',
+                    });
+                    if (r.id !== 'del') return;
+                    const wasCur = c.id === chatCur?.id;
+                    await chatRemove(c.id);
+                    const cfg = getSettings();
+                    if (cfg.chatLast?.[c.presetId || '_'] === c.id) {
+                        delete cfg.chatLast[c.presetId || '_'];
+                        saveSettings();
+                    }
+                    if (wasCur) await chatSwitchTo(chatNew(c));
+                    render();
+                }),
+            );
+            item.appendChild(acts);
+            list.appendChild(item);
+        }
+    };
+    allCb.addEventListener('change', render);
+    body.append(allRow, list);
+    const bar = cEl('div', 'shelper-modal-buttons');
+    bar.appendChild(makeToolBtn('关闭', close));
+    box.append(body, bar);
+    overlay.appendChild(box);
+    document.body.appendChild(overlay);
+    render();
+}
+
+/* ---- 窗口 ---- */
+
+function closeChatWindow() {
+    if (!chatUi) return;
+    if (chatCur) chatDrafts.set(chatCur.id, chatUi.input.value);
+    chatUi.overlay.remove();
+    chatUi = null;
+}
+
+async function openChatWindow() {
+    if (chatUi) return;
+    try {
+        await chatLoadAll();
+        if (!chatCur || (!chatBusy && chatCur.presetId !== chatPresetKey())) chatCur = chatPickInitial();
+
+        const overlay = cEl('div', 'shelper-chat-overlay');
+        const win = cEl('div', 'shelper-chat');
+
+        const head = cEl('div', 'shelper-chat-head');
+        const title = cEl('div', 'shelper-chat-title');
+        head.append(title, cBtn('新建', chatNewChat), cBtn('历史', openChatHistory), cBtn('关闭', closeChatWindow));
+
+        const booksBar = cEl('div', 'shelper-chat-booksbar');
+        const booksText = cEl('span');
+        const arrow = cEl('span', null, '▾');
+        booksBar.append(booksText, arrow);
+        const booksWrap = cEl('div', 'shelper-chat-books');
+        const filter = cEl('input', 'text_pole');
+        filter.type = 'text';
+        filter.placeholder = '搜索世界书名称';
+        const booksTools = cEl('div', 'shelper-chat-bookstools');
+        booksTools.append(
+            filter,
+            cBtn('刷新', async () => {
+                chatBookCache.clear();
+                renderChatBooks();
+                for (const [name, cfg] of Object.entries(chatCur.books)) {
+                    if (!cfg?.on) continue;
+                    try {
+                        await readChatBook(name, true);
+                    } catch (err) {
+                        toastr.warning(String(err?.message || err), '总结助手');
+                    }
+                }
+                renderChatBooks();
+                updateChatBooksBar();
+                scheduleChatTokens();
+            }),
+        );
+        const books = cEl('div', 'shelper-chat-booklist');
+        booksWrap.append(booksTools, books);
+        booksBar.addEventListener('click', () => {
+            const open = booksWrap.classList.toggle('open');
+            arrow.textContent = open ? '▴' : '▾';
+        });
+        filter.addEventListener('input', renderChatBooks);
+
+        const msgs = cEl('div', 'shelper-chat-msgs');
+        const info = cEl('div', 'shelper-chat-info');
+        const infoRow = cEl('div', 'shelper-chat-inforow');
+        infoRow.append(info, cBtn('压缩', chatManualCompress));
+
+        const inputBox = cEl('div', 'shelper-chat-input');
+        const input = cEl('textarea', 'text_pole');
+        input.rows = 3;
+        input.placeholder = '输入内容，点「发送」（有键盘时 Ctrl+Enter 也可发送）';
+        const send = cBtn('发送', chatSend, 'primary shelper-chat-send');
+        inputBox.append(input, send);
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                chatSend();
+            }
+        });
+        input.addEventListener('input', () => chatDrafts.set(chatCur.id, input.value));
+
+        win.append(head, booksBar, booksWrap, msgs, infoRow, inputBox);
+        overlay.appendChild(win);
+        document.body.appendChild(overlay);
+        chatUi = { overlay, title, booksText, books, filter, msgs, info, input, send };
+        input.value = chatDrafts.get(chatCur.id) || '';
+
+        renderChat('bottom');
+        renderChatBooks();
+        updateChatBooksBar();
+        scheduleChatTokens();
+        // 后台把启用的书读一遍，更新条目数与 token
+        (async () => {
+            const c = chatCur;
+            for (const [name, cfg] of Object.entries(c.books)) {
+                if (!cfg?.on) continue;
+                try {
+                    await readChatBook(name, true);
+                } catch (err) {
+                    console.warn('[总结助手] 读取世界书失败', err);
+                }
+            }
+            if (chatUi && chatCur === c) {
+                renderChatBooks();
+                updateChatBooksBar();
+                scheduleChatTokens();
+            }
+        })();
+    } catch (err) {
+        console.error('[总结助手] 打开聊天窗口失败', err);
+        toastr.error('打开聊天窗口失败，详情见控制台', '总结助手');
+    }
+}
+
+/* ---------------- 聊天窗口：世界书修改提议（v2.0.0 第 2 步） ---------------- */
+
+const chatSysText = (block, c) =>
+    [getSettings().chatSystemPrompt, getSettings().chatProposalPrompt, c?.summary ? `【此前聊天的摘要（较早的内容已压缩成它）】\n${c.summary}` : '', block]
+        .map((x) => String(x || '').trim())
+        .filter(Boolean)
+        .join('\n\n');
+
+// 从模型回复里找出 JSON 代码块里的条目提议。没有提议返回 null；像是提议但解析不了返回 { error }
+function extractChatProposal(text) {
+    const t = String(text ?? '').replace(/<think>[\s\S]*?<\/think>/gi, '');
+    const blocks = [...t.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map((m) => m[1].trim());
+    if (!blocks.length && /"content"/.test(t) && /"action"/.test(t)) {
+        const a = t.indexOf('[');
+        const b = t.lastIndexOf(']');
+        if (a >= 0 && b > a) blocks.push(t.slice(a, b + 1));
+    }
+    const items = [];
+    const warnings = [];
+    let error = '';
+    for (const s of blocks) {
+        let data;
+        try {
+            data = JSON.parse(s);
+        } catch {
+            if (s.includes('"content"')) error = '代码块里的 JSON 格式有误';
+            continue;
+        }
+        if (!Array.isArray(data)) data = Array.isArray(data?.entries) ? data.entries : Array.isArray(data?.items) ? data.items : [data];
+        for (const it of data) {
+            if (!it || typeof it !== 'object' || it.content == null) continue;
+            const title = String(it.title ?? it.name ?? '').trim() || `未命名${items.length + 1}`;
+            const content = String(it.content ?? '').trim();
+            if (!content) {
+                warnings.push(`「${title}」没有内容，已略过`);
+                continue;
+            }
+            let action = /update|更新/i.test(String(it.action ?? '')) ? 'update' : 'create';
+            let uid = null;
+            if (action === 'update') {
+                uid = Number(it.uid);
+                if (!Number.isFinite(uid) || it.uid === '' || it.uid == null) {
+                    warnings.push(`「${title}」要更新但没写 uid，已改为新建`);
+                    action = 'create';
+                    uid = null;
+                }
+            }
+            const type = /green|selective|绿/i.test(String(it.type ?? it.light ?? '')) ? 'green' : 'blue';
+            let keys = it.keys ?? it.triggers ?? [];
+            if (typeof keys === 'string') keys = keys.split(/[,，、;；\n]/);
+            keys = Array.isArray(keys) ? keys.map((k) => String(k).trim()).filter(Boolean) : [];
+            items.push({ book: String(it.book ?? it.worldbook ?? '').trim(), action, uid, title, type, keys, content });
+        }
+    }
+    if (items.length) return { items, warnings };
+    return error ? { error } : null;
+}
+
+function setSelectOptions(sel, options, value) {
+    sel.replaceChildren();
+    for (const [v, l] of options) {
+        const o = document.createElement('option');
+        o.value = v;
+        o.textContent = l;
+        sel.appendChild(o);
+    }
+    sel.value = options.some(([v]) => v === value) ? value : options[0][0];
+}
+
+function makeProposalCard(it, index, names, getEntries, ensure, onChange) {
+    const card = cEl('div', 'shelper-card');
+    const head = cEl('label', 'shelper-card-head');
+    const cb = cEl('input');
+    cb.type = 'checkbox';
+    cb.checked = true;
+    head.append(cb, cEl('span', null, `第 ${index + 1} 条 · 写入这条`));
+
+    const bookSel = mkSelect([['', '（请选择世界书）'], ...names.map((n) => [n, n])], it.book);
+    const actionSel = mkSelect([['create', '新建']], 'create');
+    const titleInput = cEl('input', 'text_pole');
+    titleInput.type = 'text';
+    titleInput.value = it.title;
+    const typeSel = mkSelect(
+        [
+            ['blue', '蓝灯（常驻）'],
+            ['green', '绿灯（关键词触发）'],
+        ],
+        it.type,
+    );
+    const keysInput = cEl('input', 'text_pole');
+    keysInput.type = 'text';
+    keysInput.value = it.keys.join('、');
+    const keysField = mkField('触发词（用顿号或逗号分隔）', keysInput);
+    const contentTa = cEl('textarea', 'text_pole');
+    contentTa.rows = 8;
+    contentTa.value = it.content;
+    const orig = cEl('details', 'shelper-modal-field');
+    const ot = cEl('div', 'shelper-card-orig');
+    orig.append(cEl('summary', 'shelper-modal-label', '查看被更新条目的原内容'), ot);
+
+    const rebuildActions = (wanted) => {
+        const entries = getEntries(bookSel.value);
+        setSelectOptions(actionSel, [['create', '新建'], ...entries.map((e) => [`u${e.uid}`, `更新 #${e.uid}「${entryTitle(e)}」`])], wanted);
+        syncAction();
+    };
+    const syncAction = () => {
+        const v = actionSel.value;
+        const e = v.startsWith('u') ? getEntries(bookSel.value).find((x) => x.uid === Number(v.slice(1))) : null;
+        orig.style.display = e ? '' : 'none';
+        ot.textContent = e ? String(e.content ?? '') : '';
+    };
+    const syncType = () => {
+        keysField.style.display = typeSel.value === 'green' ? '' : 'none';
+    };
+    cb.addEventListener('change', () => {
+        card.classList.toggle('skipped', !cb.checked);
+        onChange();
+    });
+    bookSel.addEventListener('change', async () => {
+        await ensure(bookSel.value);
+        rebuildActions('create');
+        onChange();
+    });
+    actionSel.addEventListener('change', () => {
+        syncAction();
+        onChange();
+    });
+    typeSel.addEventListener('change', syncType);
+    rebuildActions(it.action === 'update' ? `u${it.uid}` : 'create');
+    syncType();
+
+    card.append(head, mkField('世界书', bookSel), mkField('动作', actionSel), mkField('标题', titleInput), mkField('类型', typeSel), keysField, mkField('内容', contentTa), orig);
+    return { card, cb, bookSel, actionSel, titleInput, typeSel, keysInput, contentTa };
+}
+
+// 审阅窗口：返回 { items, templates: { 书名: 模板 uid | null } }，放弃返回 null
+async function reviewChatProposal({ res, init = {} }) {
+    const names = getTHApi('getWorldbookNames')?.() ?? [];
+    const onBooks = Object.entries(chatCur.books).filter(([, c]) => c?.on).map(([n]) => n);
+    const entriesOf = new Map();
+    const ensure = async (book) => {
+        if (!book || entriesOf.has(book)) return;
+        try {
+            entriesOf.set(book, await readChatBook(book, true));
+        } catch (err) {
+            toastr.warning(String(err?.message || err), '总结助手');
+            entriesOf.set(book, []);
+        }
+    };
+    const getEntries = (book) => entriesOf.get(book) || [];
+    for (const b of new Set([...res.items.map((i) => i.book), ...onBooks])) if (names.includes(b)) await ensure(b);
+
+    const warnings = [...res.warnings];
+    const items = res.items.map((it) => {
+        let { book, action, uid } = it;
+        if (!book && onBooks.length === 1) book = onBooks[0];
+        if (book && !names.includes(book)) {
+            warnings.push(`「${it.title}」指定的世界书「${book}」不存在，请在卡片里重新选择`);
+            book = '';
+        }
+        if (action === 'update' && !getEntries(book).some((e) => e.uid === uid)) {
+            if (book) warnings.push(`「${it.title}」要更新 #${uid}，但「${book}」里没有这个条目，已改为新建`);
+            action = 'create';
+            uid = null;
+        }
+        return { ...it, book, action, uid };
+    });
+    const unset = items.filter((i) => !i.book).length;
+    if (unset) warnings.push(`有 ${unset} 条没有指定世界书，请在卡片里选择`);
+    const preset = getActivePreset();
+
+    return await new Promise((resolve) => {
+        const overlay = cEl('div', 'shelper-overlay');
+        const box = cEl('div', 'shelper-modal');
+        box.appendChild(cEl('div', 'shelper-modal-title', `审阅世界书修改 · ${items.length} 条`));
+        const body = cEl('div', 'shelper-modal-body');
+        body.appendChild(
+            cEl('div', 'shelper-modal-msg', '每张卡片都可以直接修改（包括换世界书、改成更新哪个条目）；取消勾选「写入这条」就不会写入。' + (warnings.length ? `\n\n注意：\n${warnings.map((w) => `· ${w}`).join('\n')}` : '')),
+        );
+        const tplChoice = new Map(Object.entries(init.templates || {}).map(([b, u]) => [b, u == null ? '' : String(u)]));
+        const tplBox = cEl('div', 'shelper-modal-field');
+        const cards = [];
+        const renderTpl = () => {
+            tplBox.replaceChildren();
+            const booksWithCreate = [...new Set(cards.filter((c) => c.cb.checked && c.actionSel.value === 'create' && c.bookSel.value).map((c) => c.bookSel.value))];
+            if (!booksWithCreate.length) return;
+            tplBox.appendChild(cEl('div', 'shelper-modal-label', '新建条目的模板（除标题、内容、触发词、蓝绿灯外，其余设置沿用它；各书分别选）'));
+            for (const book of booksWithCreate) {
+                const entries = getEntries(book);
+                let value = tplChoice.get(book);
+                if (value === undefined) value = preset?.targetBook === book && preset.templateUid != null ? String(preset.templateUid) : '';
+                if (value && !entries.some((e) => String(e.uid) === value)) value = '';
+                const sel = mkSelect([['', '（不用模板，用内置默认）'], ...entries.map((e) => [String(e.uid), `${entryTitle(e)}（${lightLabel(e)}）`])], value);
+                tplChoice.set(book, value);
+                sel.addEventListener('change', () => tplChoice.set(book, sel.value));
+                tplBox.appendChild(mkField(`「${book}」`, sel));
+            }
+        };
+        items.forEach((it, i) => cards.push(makeProposalCard(it, i, names, getEntries, ensure, renderTpl)));
+        cards.forEach((c) => body.appendChild(c.card));
+        renderTpl();
+
+        const foot = cEl('div', 'shelper-card-foot');
+        const bar = cEl('div', 'shelper-modal-buttons');
+        const finish = (result) => {
+            overlay.remove();
+            resolve(result);
+        };
+        const confirm = () => {
+            const out = [];
+            const seen = new Set();
+            for (const [i, c] of cards.entries()) {
+                if (!c.cb.checked) continue;
+                const v = c.actionSel.value;
+                const type = c.typeSel.value;
+                const item = {
+                    book: c.bookSel.value,
+                    action: v === 'create' ? 'create' : 'update',
+                    uid: v === 'create' ? null : Number(v.slice(1)),
+                    title: c.titleInput.value.trim(),
+                    type,
+                    keys: type === 'green' ? splitKeys(c.keysInput.value) : [],
+                    content: c.contentTa.value.trim(),
+                };
+                const n = `第 ${i + 1} 条`;
+                if (!item.book) return toastr.warning(`${n}还没选世界书`, '总结助手');
+                if (!item.title) return toastr.warning(`${n}没有标题`, '总结助手');
+                if (!item.content) return toastr.warning(`${n}没有内容`, '总结助手');
+                if (type === 'green' && !item.keys.length) return toastr.warning(`${n}是绿灯但没有触发词（可改成蓝灯，或补上触发词）`, '总结助手');
+                if (item.action === 'update') {
+                    const k = `${item.book}\u0000${item.uid}`;
+                    if (seen.has(k)) return toastr.warning(`有两条都要更新「${item.book}」的 #${item.uid}，请改掉其中一条`, '总结助手');
+                    seen.add(k);
+                }
+                out.push(item);
+            }
+            if (!out.length) return toastr.warning('没有要写入的条目（全部被取消了）', '总结助手');
+            const templates = {};
+            for (const book of new Set(out.filter((x) => x.action === 'create').map((x) => x.book))) {
+                const v = tplChoice.get(book);
+                templates[book] = v ? Number(v) : null;
+            }
+            finish({ items: out, templates });
+        };
+        const ok = makeToolBtn('确认并写入', confirm);
+        ok.classList.add('shelper-primary');
+        bar.append(
+            ok,
+            makeToolBtn('放弃', async () => {
+                const r = await openModal({
+                    heading: '放弃这次修改提议？',
+                    message: '当前在卡片里做的修改都会丢掉（聊天里的原回复还在，可以再次审阅）。',
+                    buttons: [
+                        { id: 'drop', label: '放弃', primary: true },
+                        { id: 'back', label: '返回继续编辑' },
+                    ],
+                    escapeId: 'back',
+                });
+                if (r.id === 'drop') finish(null);
+            }),
+        );
+        foot.append(tplBox, bar);
+        box.append(body, foot);
+        overlay.appendChild(box);
+        document.body.appendChild(overlay);
+    });
+}
+
+// 写入：校验并备好全部数据 → 备份涉及的每本书 → 新建 → 更新。写入阶段出错用备份自动回滚。成功返回摘要，失败返回 null
+async function commitChatProposal(rv) {
+    let backup = null;
+    let wrote = false;
+    try {
+        const createEntries = getTHApi('createWorldbookEntries');
+        const updateWorldbook = getTHApi('updateWorldbookWith');
+        if (!createEntries || !updateWorldbook) throw new Error('没检测到酒馆助手的世界书写入接口（需要 createWorldbookEntries 和 updateWorldbookWith）');
+        const preset = getActivePreset();
+
+        // 1) 校验与备料（此阶段不写任何东西）
+        const byBook = new Map();
+        for (const it of rv.items) {
+            if (!byBook.has(it.book)) byBook.set(it.book, []);
+            byBook.get(it.book).push(it);
+        }
+        const startOrder = Number.isFinite(preset?.startOrder) ? preset.startOrder : 100;
+        let n = 0;
+        const plan = [];
+        for (const [book, list] of byBook) {
+            const before = await readBookEntries(book, '世界书');
+            const updates = new Map(list.filter((x) => x.action === 'update').map((x) => [x.uid, x]));
+            for (const uid of updates.keys()) {
+                if (!before.some((e) => e.uid === uid)) throw new Error(`要更新的条目 #${uid} 在「${book}」里已不存在`);
+            }
+            const creates = list.filter((x) => x.action === 'create');
+            let tpl = null;
+            const tu = rv.templates?.[book];
+            if (creates.length && tu != null) {
+                tpl = before.find((e) => e.uid === tu);
+                if (!tpl) throw new Error(`「${book}」的模板条目已不存在，请在审阅窗口重新选择`);
+            }
+            const newEntries = creates.map((it) => buildNewEntry(it, tpl, startOrder + n++));
+            plan.push({ book, before, updates, creates, newEntries });
+        }
+
+        // 2) 备份写入前的状态
+        backup = { id: `bk_${Date.now()}`, time: Date.now(), presetName: preset?.name || '聊天窗口', books: Object.fromEntries(plan.map((p) => [p.book, structuredClone(p.before)])) };
+        addL2Backup(backup);
+
+        // 3) 写入
+        wrote = true;
+        for (const p of plan) {
+            if (p.newEntries.length) await createEntries(p.book, p.newEntries);
+            if (p.updates.size) {
+                await updateWorldbook(p.book, (entries) => entries.map((e) => (p.updates.has(e.uid) ? applyUpdate(e, p.updates.get(e.uid)) : e)));
+            }
+        }
+
+        // 4) 收尾
+        if (preset && n) {
+            preset.startOrder = startOrder + n;
+            saveSettings();
+            renderL2();
+        }
+        for (const p of plan) chatBookCache.delete(p.book);
+        const lines = plan.map((p) => {
+            const parts = [];
+            if (p.updates.size) parts.push(`更新 ${p.updates.size} 条`);
+            if (p.newEntries.length) parts.push(`新建 ${p.newEntries.length} 条`);
+            return `「${p.book}」：${parts.join('，')}`;
+        });
+        return { lines, books: plan.map((p) => p.book), count: rv.items.length };
+    } catch (err) {
+        console.error('[总结助手] 聊天提议写入失败', err);
+        let note = '没有写入任何内容。';
+        if (wrote && backup) {
+            try {
+                await restoreBackupBooks(backup);
+                note = '已自动恢复到写入前的备份。';
+            } catch (err2) {
+                console.error('[总结助手] 自动回滚失败', err2);
+                note = `自动恢复也失败了（${err2?.message || err2}）。请到设置里的备份手动恢复，或先导出备份。`;
+            }
+        }
+        await openModal({
+            heading: '写入失败',
+            message: `${err?.message || err}\n\n${note}\n已回到审阅窗口，你的修改还在。`,
+            buttons: [{ id: 'ok', label: '返回审阅', primary: true }],
+            escapeId: 'ok',
+        });
+        return null;
+    }
+}
+
+async function runChatProposal(m, prop) {
+    if (flowActive) return toastr.info('另一个总结流程正在进行，请先完成它', '总结助手');
+    const c = chatCur;
+    flowActive = true;
+    try {
+        let res = prop;
+        let init = {};
+        while (true) {
+            const rv = await reviewChatProposal({ res, init });
+            if (!rv) return;
+            const done = await commitChatProposal(rv);
+            if (done) {
+                m.applied = { time: Date.now(), count: done.count, books: done.books };
+                await chatSave(c, { touch: false });
+                await openModal({
+                    heading: '已写入世界书',
+                    message: done.lines.join('\n') + '\n\n写入前的状态已备份，可在设置里恢复或导出。',
+                    buttons: [{ id: 'ok', label: '好的', primary: true }],
+                    escapeId: 'ok',
+                });
+                break;
+            }
+            res = { items: rv.items, warnings: [] };
+            init = { templates: rv.templates };
+        }
+    } catch (err) {
+        console.error('[总结助手] 审阅提议出错', err);
+        toastr.error('审阅提议出错，详情见控制台', '总结助手');
+    } finally {
+        flowActive = false;
+        if (chatUi && chatCur === c) {
+            renderChat();
+            renderChatBooks();
+            updateChatBooksBar();
+            scheduleChatTokens();
+            for (const [name, cfg] of Object.entries(c.books)) {
+                if (cfg?.on && !chatBookCache.has(name)) {
+                    readChatBook(name, true)
+                        .then(() => {
+                            if (chatUi && chatCur === c) {
+                                renderChatBooks();
+                                updateChatBooksBar();
+                                scheduleChatTokens();
+                            }
+                        })
+                        .catch((err) => console.warn('[总结助手] 写入后刷新世界书失败', err));
+                }
+            }
+        }
+        refreshStatus();
+    }
+}
+
+function chatOpenProposal(m) {
+    if (chatBusy) return chatBusyHint();
+    const prop = extractChatProposal(m.content);
+    if (!prop || prop.error) return toastr.warning('这条回复里没有可用的提议', '总结助手');
+    return runChatProposal(m, prop);
+}
+
+function makeProposalBar(m) {
+    const prop = extractChatProposal(m.content);
+    if (!prop) return null;
+    const bar = cEl('div', 'shelper-prop');
+    if (prop.error) {
+        bar.appendChild(cEl('div', 'shelper-sel-meta', `这条回复里好像有世界书修改提议，但没能解析（${prop.error}）。可以点「编辑」修正 JSON 后再试。`));
+        return bar;
+    }
+    const books = [...new Set(prop.items.map((i) => i.book).filter(Boolean))];
+    bar.appendChild(cEl('div', 'shelper-prop-title', `世界书修改提议：${prop.items.length} 条` + (books.length ? `（${books.join('、')}）` : '')));
+    if (m.applied) bar.appendChild(cEl('div', 'shelper-sel-meta', `已于 ${fmtTime(m.applied.time)} 写入`));
+    bar.appendChild(cBtn(m.applied ? '再次审阅' : '审阅并写入', () => chatOpenProposal(m), 'primary'));
+    return bar;
+}
+
+/* ---------------- 聊天窗口：上下文上限、摘要压缩、带摘要新建（v2.0.0 第 3 步） ---------------- */
+
+const CHAT_SUM_DEFAULTS = Object.freeze({ mode: 'same', profileId: '', profileModel: '', url: '', key: '', source: 'openai', model: '', maxTokens: 4096 });
+
+// 摘要用的 API 设置：same 同聊天 | current 当前连接 | profile 连接配置 | manual 手动填写
+function getChatSum() {
+    const s = getSettings();
+    if (!s.chatSum || typeof s.chatSum !== 'object') s.chatSum = {};
+    for (const k of Object.keys(CHAT_SUM_DEFAULTS)) {
+        if (!Object.hasOwn(s.chatSum, k)) s.chatSum[k] = CHAT_SUM_DEFAULTS[k];
+    }
+    return s.chatSum;
+}
+
+// 转成 callMessages 能用的配置
+function chatSumCfg() {
+    const s = getSettings();
+    const u = getChatSum();
+    const maxTokens = Number.isFinite(u.maxTokens) && u.maxTokens > 0 ? u.maxTokens : CHAT_SUM_DEFAULTS.maxTokens;
+    if (u.mode === 'current') return { apiMode: 'current', apiMaxTokens: maxTokens };
+    if (u.mode === 'profile') {
+        if (!u.profileId) throw new Error('摘要用的 API 选了「连接配置」，但还没选具体的配置（在设置里的「聊天窗口」栏选）');
+        return { apiMode: 'custom', apiProfileId: u.profileId, apiProfileModel: u.profileModel, apiMaxTokens: maxTokens };
+    }
+    if (u.mode === 'manual') {
+        return { apiMode: 'custom', apiProfileId: '', apiUrl: u.url, apiKey: u.key, apiSource: u.source, apiModel: u.model, apiMaxTokens: maxTokens };
+    }
+    return s;
+}
+
+const chatActiveMsgs = (c) => c.messages.filter((m) => !m.inSummary);
+
+// 上下文 token：系统提示词 + 摘要 + 世界书 + 未被压缩的聊天
+async function chatCountTokens(c) {
+    const count = SillyTavern.getContext().getTokenCountAsync;
+    const block = await buildBooksBlock(c, { quiet: true });
+    const sysP = chatSysText('', c);
+    const total = await count([sysP, block, ...chatActiveMsgs(c).map((m) => m.content)].filter(Boolean).join('\n'));
+    const bookTok = block ? await count(block) : 0;
+    return { total, bookTok };
+}
+
+// 可以被压缩的较早消息（保留最近几条，且保留部分从 user 消息开头）
+function chatCompressRange(c) {
+    const keep = Math.max(0, Math.floor(Number(getSettings().chatKeepLast)) || 0);
+    const act = chatActiveMsgs(c);
+    let cut = act.length - keep;
+    if (keep > 0) while (cut > 0 && act[cut]?.role !== 'user') cut--;
+    return cut > 0 ? act.slice(0, cut) : [];
+}
+
+// 生成摘要（把此前的摘要一起合并）；用户点停止返回 null，失败抛错
+async function chatSummarize(c, msgs, ac, id) {
+    const transcript = msgs.map((m) => `${m.role === 'user' ? '用户' : '模型'}：${m.content}`).join('\n\n');
+    const user = (c.summary ? `【此前的摘要，需要合并进新摘要】\n${c.summary}\n\n` : '') + `【需要摘要的聊天】\n${transcript}`;
+    const out = String((await callMessages([{ role: 'system', content: String(getSettings().chatSumPrompt || DEFAULT_CHAT_SUM_PROMPT) }, { role: 'user', content: user }], id, ac.signal, chatSumCfg())) ?? '').trim();
+    if (ac.signal.aborted) return null;
+    if (!out) throw new Error('模型返回了空内容');
+    return out;
+}
+
+// 生成 → 弹出可编辑的摘要 → 采用 / 重新生成 / 跳过 / 取消。返回 { status: 'ok', text } | { status: 'skip' } | { status: 'cancel' }
+async function chatMakeSummary(c, msgs, { heading, allowSkip, ac, id }) {
+    let text = null;
+    while (true) {
+        if (text === null) {
+            try {
+                text = await chatSummarize(c, msgs, ac, id);
+            } catch (err) {
+                console.error('[总结助手] 生成摘要失败', err);
+                const r = await openModal({
+                    heading: '生成摘要失败',
+                    message: String(err?.message || err),
+                    buttons: [{ id: 'retry', label: '重试', primary: true }, ...(allowSkip ? [{ id: 'skip', label: '跳过压缩，直接发送' }] : []), { id: 'cancel', label: '取消' }],
+                    escapeId: 'cancel',
+                });
+                if (r.id === 'retry') continue;
+                return { status: r.id === 'skip' ? 'skip' : 'cancel' };
+            }
+            if (text === null) return { status: 'cancel' };
+        }
+        const r = await openModal({
+            heading,
+            message: '可以直接修改摘要。采用后，被压缩的消息不再发给模型（聊天里仍保留，可以撤销压缩）。',
+            fields: [{ key: 'text', label: '摘要', type: 'textarea', value: text, rows: 14, grow: true }],
+            buttons: [{ id: 'ok', label: '采用', primary: true }, { id: 'regen', label: '重新生成' }, ...(allowSkip ? [{ id: 'skip', label: '跳过压缩，直接发送' }] : []), { id: 'cancel', label: '取消' }],
+            escapeId: 'cancel',
+        });
+        if (r.id === 'ok') {
+            const t = r.values.text.trim();
+            if (!t) {
+                toastr.warning('摘要不能是空的', '总结助手');
+                text = '';
+                continue;
+            }
+            return { status: 'ok', text: t };
+        }
+        if (r.id === 'regen') {
+            text = null;
+            continue;
+        }
+        return { status: r.id === 'skip' ? 'skip' : 'cancel' };
+    }
+}
+
+// 压缩 msgs：摘要写入聊天，被压缩的消息打上标记（不删除）
+async function chatRunCompress(c, msgs, opts) {
+    const r = await chatMakeSummary(c, msgs, opts);
+    if (r.status === 'ok') {
+        c.summary = r.text;
+        for (const m of msgs) m.inSummary = true;
+        await chatSave(c, { touch: false });
+        toastr.success(`已压缩 ${msgs.length} 条消息`, '总结助手');
+    }
+    return r;
+}
+
+// 在忙碌状态下执行（界面显示“生成中”、可点停止）
+async function withChatBusy(label, fn) {
+    if (chatBusy) return null;
+    chatBusy = true;
+    chatBusyLabel = label;
+    chatGenId = `shelper_chat_${Date.now()}`;
+    const ac = new AbortController();
+    chatAbort = ac;
+    renderChat();
+    try {
+        return await fn(ac, chatGenId);
+    } catch (err) {
+        console.error('[总结助手] 聊天操作失败', err);
+        toastr.error(`操作失败：${err?.message || err}`, '总结助手');
+        return null;
+    } finally {
+        chatBusy = false;
+        chatAbort = null;
+        chatBusyLabel = '';
+        renderChat('bottom');
+        scheduleChatTokens();
+    }
+}
+
+// 发送前检查：超过上限就压缩。返回 false 表示用户取消，不要发送
+async function chatEnsureRoom(c, ac, id) {
+    const s = getSettings();
+    const limit = Number(s.chatMaxTokens);
+    if (!(limit > 0)) return true;
+    const { total, bookTok } = await chatCountTokens(c);
+    if (total <= limit) return true;
+    const head = `上下文约 ${total} token，超过上限 ${limit}（其中世界书约 ${bookTok}）`;
+    const range = chatCompressRange(c);
+    if (!range.length) {
+        toastr.warning(`${head}，但可压缩的聊天不够。可以减少世界书条目、调大上限，或减少「至少保留」的条数`, '总结助手');
+        return true;
+    }
+    if (!s.chatAutoCompress) {
+        toastr.warning(`${head}，可以点下方的「压缩」手动压缩`, '总结助手');
+        return true;
+    }
+    chatBusyLabel = '正在压缩较早的聊天…';
+    renderChat('bottom');
+    const r = await chatRunCompress(c, range, { heading: `压缩较早的聊天 · ${head}`, allowSkip: true, ac, id });
+    chatBusyLabel = '';
+    if (r.status === 'ok') {
+        const after = await chatCountTokens(c);
+        if (after.total > limit) toastr.warning(`压缩后仍约 ${after.total} token，超过上限 ${limit}，主要是世界书占的（约 ${after.bookTok}）`, '总结助手');
+    }
+    return r.status !== 'cancel';
+}
+
+async function chatManualCompress() {
+    if (chatBusy) return chatBusyHint();
+    const c = chatCur;
+    const range = chatCompressRange(c);
+    if (!range.length) {
+        const keep = Math.max(0, Math.floor(Number(getSettings().chatKeepLast)) || 0);
+        return toastr.info(`没有可压缩的较早聊天（至少保留最近 ${keep} 条，可在设置里调）`, '总结助手');
+    }
+    await withChatBusy('正在压缩较早的聊天…', (ac, id) => chatRunCompress(c, range, { heading: '压缩较早的聊天', allowSkip: false, ac, id }));
+}
+
+// 新建聊天时带摘要：把这场聊天（含已有摘要）整理成摘要。返回摘要文字，取消返回 null
+async function chatSummarizeWhole(old) {
+    const msgs = chatActiveMsgs(old);
+    if (!msgs.length) return old.summary || '';
+    const r = await withChatBusy('正在整理这场聊天的摘要…', (ac, id) => chatMakeSummary(old, msgs, { heading: '带到新聊天的摘要', allowSkip: false, ac, id }));
+    return r && r.status === 'ok' ? r.text : null;
+}
+
+async function chatNewChat() {
+    if (chatBusy) return chatBusyHint();
+    const old = chatCur;
+    if (!old.messages.length && !old.summary) return toastr.info('当前已经是新聊天', '总结助手');
+    const r = await openModal({
+        heading: '新建聊天',
+        message: '旧聊天会自动保存，可以在「历史」里找回。',
+        buttons: [
+            { id: 'blank', label: '新建空白聊天', primary: true },
+            { id: 'carry', label: '带着摘要新建（把这场聊天整理成摘要带过去）' },
+            { id: 'cancel', label: '取消' },
+        ],
+        escapeId: 'cancel',
+    });
+    if (r.id === 'cancel' || chatBusy || chatCur !== old) return;
+    let summary = '';
+    if (r.id === 'carry') {
+        const text = await chatSummarizeWhole(old);
+        if (text === null) return;
+        summary = text;
+    }
+    const next = chatNew(old);
+    next.summary = summary;
+    await chatSwitchTo(next);
+    toastr.success(summary ? '已新建聊天，摘要已带过去（在聊天顶部可以查看和修改）' : '旧聊天已保存，可以在「历史」里找回', '总结助手');
+}
+
+function makeSummaryCard(c) {
+    const d = cEl('details', 'shelper-sumcard');
+    const n = c.messages.filter((m) => m.inSummary).length;
+    d.appendChild(cEl('summary', null, `聊天摘要（${c.summary.length} 字${n ? `，已压缩 ${n} 条消息` : ''}）`));
+    d.appendChild(cEl('div', 'shelper-msg-text', c.summary));
+    const acts = cEl('div', 'shelper-msg-acts');
+    acts.append(
+        cBtn('编辑', async () => {
+            if (chatBusy) return chatBusyHint();
+            const r = await openModal({
+                heading: '编辑摘要',
+                fields: [{ key: 'text', label: '摘要', type: 'textarea', value: c.summary, rows: 14, grow: true }],
+                buttons: [{ id: 'ok', label: '保存', primary: true }, { id: 'cancel', label: '取消' }],
+                escapeId: 'cancel',
+            });
+            if (r.id !== 'ok') return;
+            const t = r.values.text.trim();
+            if (!t) return toastr.warning('摘要不能是空的（要去掉摘要请点「撤销」）', '总结助手');
+            c.summary = t;
+            await chatSave(c, { touch: false });
+            renderChat();
+            scheduleChatTokens();
+        }),
+        cBtn(n ? '撤销压缩' : '删除摘要', async () => {
+            if (chatBusy) return chatBusyHint();
+            const r = await openModal({
+                heading: n ? '撤销压缩？' : '删除摘要？',
+                message: n ? `摘要会被删除，被压缩的 ${n} 条消息重新发给模型。` : '摘要会被删除。',
+                buttons: [{ id: 'ok', label: n ? '撤销' : '删除', primary: true }, { id: 'cancel', label: '取消' }],
+                escapeId: 'cancel',
+            });
+            if (r.id !== 'ok') return;
+            c.summary = '';
+            for (const m of c.messages) delete m.inSummary;
+            await chatSave(c, { touch: false });
+            renderChat();
+            scheduleChatTokens();
+        }),
+    );
+    d.appendChild(acts);
+    return d;
+}
+
+function addChatMenuEntry() {
+    const menu = document.getElementById('extensionsMenu');
+    if (!menu || document.getElementById('shelper_chat_menu')) return;
+    const item = cEl('div', 'list-group-item flex-container flexGap5');
+    item.id = 'shelper_chat_menu';
+    item.append(cEl('div', 'fa-solid fa-comments extensionsMenuExtensionButton'), cEl('span', null, '总结助手聊天'));
+    item.addEventListener('click', () => openChatWindow());
+    menu.appendChild(item);
+}
+
 jQuery(() => {
     try {
         buildPanel();
+        addChatMenuEntry();
         const { eventSource, event_types } = SillyTavern.getContext();
         eventSource.on(event_types.MESSAGE_RECEIVED, () => {
             setTimeout(maybePrompt, 300);
