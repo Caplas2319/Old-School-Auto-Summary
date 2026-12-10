@@ -1,4 +1,4 @@
-// Old-School-Auto-Summary v2.0.0（原「总结助手」；v1.x 为二级总结功能，v2.0.0 加入聊天窗口：第 3 步）
+// Old-School-Auto-Summary v2.1.1（原「总结助手」；v1.x 为二级总结功能，v2.0.x 加入聊天窗口，v2.1.0 精简勾选界面 + 启用开关，v2.1.1 二级总结/聊天窗口可单独选 API）
 // 达到阈值提醒 → 生成总结（优先酒馆助手 generateRaw）→ 可编辑弹窗 → 确认后写入世界书（复制模板条目）→ 隐藏已总结楼层
 
 const MODULE = 'summary_helper';
@@ -41,6 +41,10 @@ const DEFAULTS = Object.freeze({
 });
 
 const API_SOURCES = ['openai', 'claude', 'openrouter', 'makersuite', 'vertexai', 'azure_openai', 'custom', 'deepseek', 'xai'];
+
+// 通用 API 选择（二级总结预设、聊天窗口共用）：follow 跟随一级总结 | current 当前连接 | profile 连接配置 | manual 手动填写
+const API_CFG_DEFAULTS = Object.freeze({ mode: 'follow', profileId: '', profileModel: '', url: '', key: '', source: 'openai', model: '', maxTokens: 4096 });
+const API_MODES = ['follow', 'current', 'profile', 'manual'];
 
 let flowActive = false;
 
@@ -219,6 +223,7 @@ async function callRaw(transcript, systemPrompt, generationId, signal) {
 function showBusy(message, onCancel) {
     const overlay = document.createElement('div');
     overlay.className = 'shelper-overlay';
+    shieldOverlay(overlay);
     const box = document.createElement('div');
     box.className = 'shelper-modal shelper-busy';
     const text = document.createElement('div');
@@ -309,6 +314,7 @@ function openModal({ heading, message = '', fields = [], buttons, escapeId }) {
     return new Promise((resolve) => {
         const overlay = document.createElement('div');
         overlay.className = 'shelper-overlay';
+        shieldOverlay(overlay);
         const box = document.createElement('div');
         box.className = 'shelper-modal';
 
@@ -898,6 +904,7 @@ function getL2() {
     const l2 = s.l2;
     if (!Array.isArray(l2.presets)) l2.presets = [];
     if (typeof l2.activeId !== 'string') l2.activeId = '';
+    if (typeof l2.enabled !== 'boolean') l2.enabled = true; // 二级总结总开关：关掉后不再弹提醒、不再询问绑定，手动打开勾选界面仍可用
     if (!Number.isFinite(l2.popupSeconds) || l2.popupSeconds < 1) l2.popupSeconds = 15; // 提醒弹窗停留秒数（所有预设通用）
     if (!Number.isFinite(l2.maxInputTokens) || l2.maxInputTokens < 0) l2.maxInputTokens = 24000; // 单次发送的 token 提示上限，0 = 不提醒
     if (!l2.bindings || typeof l2.bindings !== 'object') l2.bindings = {}; // 聊天 id → 预设 id
@@ -906,6 +913,8 @@ function getL2() {
         for (const k of Object.keys(L2_PRESET_DEFAULTS)) {
             if (!Object.hasOwn(p, k)) p[k] = L2_PRESET_DEFAULTS[k];
         }
+        if (!p.api || typeof p.api !== 'object') p.api = {};
+        fillApiCfg(p.api); // 这套预设生成二级总结用的 API
     }
     return l2;
 }
@@ -960,7 +969,7 @@ async function askPresetName(heading, value = '') {
 
 function addPreset(name, base = null) {
     const l2 = getL2();
-    const p = { ...structuredClone(L2_PRESET_DEFAULTS), ...(base ? structuredClone(base) : {}), id: newPresetId(), name };
+    const p = { ...structuredClone(L2_PRESET_DEFAULTS), api: { ...API_CFG_DEFAULTS }, ...(base ? structuredClone(base) : {}), id: newPresetId(), name };
     l2.presets.push(p);
     l2.activeId = p.id;
     saveSettings();
@@ -1028,7 +1037,7 @@ async function onChatChanged() {
             toastr.warning('这个聊天绑定的预设已不存在，请重新选择', '总结助手');
         }
         renderL2();
-        if (!l2.presets.length || askingBind || askedChats.has(chatId)) return;
+        if (!l2.enabled || !l2.presets.length || askingBind || askedChats.has(chatId)) return;
         askedChats.add(chatId);
         askingBind = true;
         try {
@@ -1080,6 +1089,7 @@ function renderL2() {
     if (!document.getElementById('l2_preset')) return;
     renderL2Backups();
     const l2 = getL2();
+    $('#l2_enabled').prop('checked', l2.enabled);
     const p = getActivePreset();
     fillSelect(
         $('#l2_preset'),
@@ -1098,6 +1108,7 @@ function renderL2() {
     else t = '当前聊天还没有绑定预设。';
     $('#l2_bindinfo').text(`${t} 共 ${countBound(l2, p.id)} 个聊天绑定了此预设。`);
 
+    syncApiPanel('l2api', p.api);
     $('#l2_prompt').val(getL2Prompt(p));
     $('#l2_order').val(p.startOrder);
     $('#l2_trigger').val(p.triggerCount);
@@ -1110,6 +1121,13 @@ function renderL2() {
 
 function bindL2Panel() {
     bindL2Backups();
+    bindApiPanel('l2api', () => getActivePreset()?.api);
+    $('#l2_enabled').on('change', function () {
+        const l2 = getL2();
+        l2.enabled = $(this).prop('checked');
+        saveSettings();
+        if (l2.enabled) setTimeout(checkL2Trigger, 300);
+    });
     $('#l2_preset').on('change', function () {
         getL2().activeId = String($(this).val() || '');
         saveSettings();
@@ -1320,7 +1338,7 @@ function makeToolBtn(label, onClick) {
     return b;
 }
 
-// 勾选界面：来源书条目（要整理的）+ 目标书条目（允许改动的）。确认后返回选择，取消返回 null
+// 勾选界面（v2.1.0 精简版）：来源书条目（要整理的）+ 目标书条目（允许改动的）。确认后返回选择，取消返回 null
 async function openL2Selection() {
     if (l2Busy) return null;
     const p = getActivePreset();
@@ -1350,15 +1368,10 @@ async function openL2Selection() {
     return await new Promise((resolve) => {
         const overlay = document.createElement('div');
         overlay.className = 'shelper-overlay';
+        shieldOverlay(overlay);
         const box = document.createElement('div');
-        box.className = 'shelper-modal';
+        box.className = 'shelper-modal shelper-l2sel';
 
-        const title = document.createElement('div');
-        title.className = 'shelper-modal-title';
-        title.textContent = `二级总结 · 选择条目`;
-        const msg = document.createElement('div');
-        msg.className = 'shelper-modal-msg';
-        msg.textContent = `预设「${p.name}」：来源书「${p.sourceBook}」→ 目标书「${p.targetBook || '未选择'}」`;
         const body = document.createElement('div');
         body.className = 'shelper-modal-body';
         const summary = document.createElement('div');
@@ -1371,13 +1384,17 @@ async function openL2Selection() {
             const d = dstRows.filter((r) => r.cb.checked);
             const sl = s.reduce((n, r) => n + entryLen(r.entry), 0);
             const dl = d.reduce((n, r) => n + entryLen(r.entry), 0);
-            summary.textContent = `已选来源 ${s.length} 条 · ${sl} 字；允许改动 ${d.length} 条 · ${dl} 字；合计 ${sl + dl} 字`;
+            summary.textContent = `来源 ${s.length} 条 · ${sl} 字｜改动 ${d.length} 条 · ${dl} 字｜合计 ${sl + dl} 字`;
         };
 
-        // 来源区
-        const srcLabel = document.createElement('div');
-        srcLabel.className = 'shelper-modal-label';
-        srcLabel.textContent = `来源书条目（共 ${srcEntries.length} 条，已启用 ${srcEntries.filter((e) => e.enabled).length} 条；勾选 = 本次要整理）`;
+        const label = (text) => {
+            const el = document.createElement('div');
+            el.className = 'shelper-modal-label shelper-l2sel-label';
+            el.textContent = text;
+            return el;
+        };
+
+        // 来源书
         const srcList = document.createElement('div');
         srcList.className = 'shelper-sel-list';
         for (const e of srcEntries) {
@@ -1387,39 +1404,7 @@ async function openL2Selection() {
         }
         if (!srcEntries.length) srcList.textContent = '（来源书里没有条目）';
 
-        const onlyRow = document.createElement('label');
-        onlyRow.className = 'shelper-modal-field shelper-modal-check';
-        const onlyCb = document.createElement('input');
-        onlyCb.type = 'checkbox';
-        const onlyTxt = document.createElement('span');
-        onlyTxt.textContent = '只看已启用的（隐藏的条目会取消勾选）';
-        onlyRow.append(onlyCb, onlyTxt);
-        const visibleSrc = () => srcRows.filter((r) => r.row.style.display !== 'none');
-        onlyCb.addEventListener('change', () => {
-            for (const r of srcRows) {
-                const hide = onlyCb.checked && !r.entry.enabled;
-                r.row.style.display = hide ? 'none' : '';
-                if (hide) r.cb.checked = false;
-            }
-            updateSummary();
-        });
-        const srcTools = document.createElement('div');
-        srcTools.className = 'shelper-row-grid';
-        srcTools.append(
-            makeToolBtn('全选', () => {
-                visibleSrc().forEach((r) => (r.cb.checked = true));
-                updateSummary();
-            }),
-            makeToolBtn('反选', () => {
-                visibleSrc().forEach((r) => (r.cb.checked = !r.cb.checked));
-                updateSummary();
-            }),
-        );
-
-        // 目标区
-        const dstLabel = document.createElement('div');
-        dstLabel.className = 'shelper-modal-label';
-        dstLabel.textContent = `目标书里已有的整理条目（共 ${dstEntries.length} 条；勾选 = 本次允许模型改动，未勾选的原样不动）`;
+        // 目标书
         const dstList = document.createElement('div');
         dstList.className = 'shelper-sel-list';
         for (const e of dstEntries) {
@@ -1427,24 +1412,12 @@ async function openL2Selection() {
             dstRows.push(r);
             dstList.appendChild(r.row);
         }
-        if (!dstEntries.length) dstList.textContent = p.targetBook ? '（目标书里还没有条目，首次整理会全部新建）' : '（还没选目标书）';
-        const dstTools = document.createElement('div');
-        dstTools.className = 'shelper-row-grid';
-        dstTools.append(
-            makeToolBtn('全选', () => {
-                dstRows.forEach((r) => (r.cb.checked = true));
-                updateSummary();
-            }),
-            makeToolBtn('反选', () => {
-                dstRows.forEach((r) => (r.cb.checked = !r.cb.checked));
-                updateSummary();
-            }),
-        );
+        if (!dstEntries.length) dstList.textContent = p.targetBook ? '（目标书里还没有条目）' : '（还没选目标书）';
 
-        body.append(srcLabel, onlyRow, srcTools, srcList, dstLabel, dstTools, dstList);
+        body.append(label(`来源书：${p.sourceBook}`), srcList, label(`目标书：${p.targetBook || '（未选择）'}`), dstList, label('以上条目允许模型改动'));
 
         const bar = document.createElement('div');
-        bar.className = 'shelper-modal-buttons';
+        bar.className = 'shelper-modal-buttons shelper-l2sel-buttons';
         const onKey = (e) => {
             if (e.key === 'Escape') {
                 e.stopPropagation();
@@ -1478,7 +1451,7 @@ async function openL2Selection() {
             makeToolBtn('取消', () => finish(null)),
         );
 
-        box.append(title, msg, body, summary, bar);
+        box.append(body, summary, bar);
         overlay.appendChild(box);
         document.body.appendChild(overlay);
         updateSummary();
@@ -1530,6 +1503,7 @@ function showL2Reminder(p, count) {
 
 async function checkL2Trigger() {
     try {
+        if (!getL2().enabled) return;
         const p = getActivePreset();
         if (!p || !p.sourceBook || !(p.triggerCount > 0)) return;
         if (l2Busy || flowActive || askingBind) return;
@@ -1601,8 +1575,9 @@ async function generateL2Text(userText, systemPrompt, label) {
     const id = `shelper_l2_${Date.now()}`;
     let cancelled = false;
     const ac = new AbortController();
-    const st = getSettings();
-    const viaProfile = st.apiMode === 'custom' && !!st.apiProfileId;
+    const pr = getActivePreset();
+    const cfg = pr ? apiCfgRuntime(pr.api, '二级总结的 API ') : getSettings();
+    const viaProfile = cfg.apiMode === 'custom' && !!cfg.apiProfileId;
     const canCancel = viaProfile || (th && typeof th.stopGenerationById === 'function');
     const busy = showBusy(
         label,
@@ -1619,7 +1594,11 @@ async function generateL2Text(userText, systemPrompt, label) {
             : null,
     );
     try {
-        const out = String((await callRaw(userText, systemPrompt, id, ac.signal)) ?? '').trim();
+        const messages = [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userText },
+        ];
+        const out = String((await callMessages(messages, id, ac.signal, cfg)) ?? '').trim();
         if (cancelled) return null;
         if (!out) throw new Error('模型返回了空内容');
         return out;
@@ -1754,8 +1733,12 @@ async function startL2Flow() {
     }
     flowActive = true;
     try {
+        const drawerWasOpen = isExtDrawerOpen();
         const r = await openL2Selection();
-        if (!r) return;
+        if (!r) {
+            reopenExtDrawer(drawerWasOpen);
+            return;
+        }
         const sel = r.selection;
         if (r.mode === 'save') {
             toastr.success(`已记录选择：来源 ${sel.src.length} 条，允许改动 ${sel.dst.length} 条`, '总结助手');
@@ -1957,6 +1940,7 @@ async function reviewL2Result({ res, dstEntries, preset, srcCount, canRegen, ini
     return await new Promise((resolve) => {
         const overlay = document.createElement('div');
         overlay.className = 'shelper-overlay';
+        shieldOverlay(overlay);
         const box = document.createElement('div');
         box.className = 'shelper-modal';
 
@@ -2312,7 +2296,18 @@ function sanitizePreset(raw) {
         prompt: typeof raw.prompt === 'string' ? raw.prompt : d.prompt,
         startOrder: num(raw.startOrder, d.startOrder),
         closeSource: typeof raw.closeSource === 'boolean' ? raw.closeSource : d.closeSource,
+        api: sanitizeApiCfg(raw.api),
     };
+}
+
+function sanitizeApiCfg(raw) {
+    const o = { ...API_CFG_DEFAULTS };
+    if (raw && typeof raw === 'object') {
+        for (const k of ['profileId', 'profileModel', 'url', 'key', 'source', 'model']) if (typeof raw[k] === 'string') o[k] = raw[k];
+        if (API_MODES.includes(raw.mode)) o.mode = raw.mode;
+        if (typeof raw.maxTokens === 'number' && Number.isFinite(raw.maxTokens) && raw.maxTokens > 0) o.maxTokens = raw.maxTokens;
+    }
+    return o;
 }
 
 // 返回导入的套数；格式不对抛错
@@ -2344,7 +2339,7 @@ async function exportL2Presets() {
     if (!l2.presets.length) return toastr.info('还没有预设可导出', '总结助手');
     const r = await openModal({
         heading: '导出预设',
-        message: '预设里记的是世界书名称、提示词等设置；聊天绑定不会导出。',
+        message: '预设里记的是世界书名称、提示词、API 设置等；聊天绑定不会导出，API Key 也不会导出（导入后需要重新填）。',
         fields: [
             {
                 key: 'which',
@@ -2363,7 +2358,7 @@ async function exportL2Presets() {
     });
     if (r.id === 'cancel') return;
     const list = r.values.which === '__all' ? l2.presets : l2.presets.filter((p) => p.id === r.values.which);
-    const json = JSON.stringify({ type: L2_PRESET_FILE_TYPE, version: 1, presets: list.map(({ id, ...rest }) => rest) }, null, 2);
+    const json = JSON.stringify({ type: L2_PRESET_FILE_TYPE, version: 1, presets: list.map(({ id, ...rest }) => ({ ...rest, api: { ...(rest.api || {}), key: '' } })) }, null, 2);
     if (r.id === 'file') {
         downloadText(`${L2_PRESET_FILE_TYPE}-${fmtTime(Date.now()).replace(/[ :]/g, '-')}.json`, json);
         return;
@@ -2414,6 +2409,240 @@ function warnSameBook(p) {
     if (p && p.sourceBook && p.sourceBook === p.targetBook) {
         toastr.warning('来源书和目标书是同一本：整理结果会和一级总结混在同一本书里，勾选时注意别把同一条既当来源又当目标', '总结助手');
     }
+}
+
+/* ---------------- 通用 API 选择（v2.1.1：二级总结预设、聊天窗口共用） ---------------- */
+
+function fillApiCfg(o) {
+    for (const k of Object.keys(API_CFG_DEFAULTS)) if (!Object.hasOwn(o, k)) o[k] = API_CFG_DEFAULTS[k];
+    if (!API_MODES.includes(o.mode)) o.mode = 'follow';
+    return o;
+}
+
+// 转成 callMessages 能用的配置；follow = 沿用一级总结的 API 设置
+function apiCfgRuntime(u, where) {
+    const maxTokens = Number.isFinite(u.maxTokens) && u.maxTokens > 0 ? u.maxTokens : API_CFG_DEFAULTS.maxTokens;
+    if (u.mode === 'current') return { apiMode: 'current', apiMaxTokens: maxTokens };
+    if (u.mode === 'profile') {
+        if (!u.profileId) throw new Error(`${where}选了「连接配置」，但还没选具体的配置`);
+        return { apiMode: 'custom', apiProfileId: u.profileId, apiProfileModel: u.profileModel, apiMaxTokens: maxTokens };
+    }
+    if (u.mode === 'manual') {
+        return { apiMode: 'custom', apiProfileId: '', apiUrl: u.url, apiKey: u.key, apiSource: u.source, apiModel: u.model, apiMaxTokens: maxTokens };
+    }
+    return getSettings();
+}
+
+function apiPanelHtml(px, label) {
+    return `
+              <label class="shelper-field">
+                <span>${label}</span>
+                <select id="${px}_mode" class="text_pole">
+                  <option value="follow">跟随一级总结的 API</option>
+                  <option value="current">当前连接</option>
+                  <option value="profile">连接配置</option>
+                  <option value="manual">手动填写</option>
+                </select>
+              </label>
+              <div id="${px}_profilebox" style="display:none">
+                <label class="shelper-field">
+                  <span>使用酒馆「API 连接配置」里保存的配置（沿用其地址、Key、模型）</span>
+                  <select id="${px}_profile" class="text_pole"></select>
+                </label>
+                <label class="shelper-field">
+                  <span>模型（留空 = 用所选配置自带的模型）</span>
+                  <input type="text" id="${px}_pmodel" class="text_pole">
+                </label>
+                <label class="shelper-field">
+                  <span>拉取到的模型（点选即填入上面）</span>
+                  <select id="${px}_pmodellist" class="text_pole"><option value="">（先点“获取模型列表”）</option></select>
+                </label>
+                <div class="shelper-row">
+                  <div id="${px}_pfetch" class="menu_button">获取模型列表</div>
+                </div>
+              </div>
+              <div id="${px}_manualbox" style="display:none">
+                <label class="shelper-field">
+                  <span>API 地址</span>
+                  <input type="text" id="${px}_url" class="text_pole" placeholder="https://.../v1">
+                </label>
+                <label class="shelper-field">
+                  <span>API Key</span>
+                  <input type="password" id="${px}_key" class="text_pole" autocomplete="off">
+                </label>
+                <label class="shelper-field">
+                  <span>来源类型</span>
+                  <select id="${px}_source" class="text_pole"></select>
+                </label>
+                <label class="shelper-field">
+                  <span>模型</span>
+                  <input type="text" id="${px}_model" class="text_pole">
+                </label>
+                <label class="shelper-field">
+                  <span>拉取到的模型（点选即填入上面）</span>
+                  <select id="${px}_modellist" class="text_pole"><option value="">（先点“拉取模型列表”）</option></select>
+                </label>
+                <div class="shelper-row">
+                  <div id="${px}_fetch" class="menu_button">拉取模型列表</div>
+                </div>
+              </div>
+              <label class="shelper-field" id="${px}_maxbox" style="display:none">
+                <span>最大输出 token</span>
+                <input type="number" id="${px}_max" class="text_pole" min="256" step="256">
+              </label>`;
+}
+
+// 把配置对象里的值填回界面（切换预设、刷新时调用）
+function syncApiPanel(px, c) {
+    if (!c || !document.getElementById(`${px}_mode`)) return;
+    fillApiCfg(c);
+    const q = (n) => $(`#${px}_${n}`);
+    q('mode').val(c.mode);
+    const profiles = getProfiles();
+    const options = [['', profiles.length ? '（请选择）' : '（没找到连接配置）'], ...profiles.map((p) => [p.id, p.name || p.id])];
+    if (c.profileId && !profiles.some((p) => p.id === c.profileId)) options.push([c.profileId, '（所选配置已不存在）']);
+    fillSelect(q('profile'), options, c.profileId);
+    q('pmodel').val(c.profileModel);
+    q('url').val(c.url);
+    q('key').val(c.key);
+    q('source').val(c.source);
+    q('model').val(c.model);
+    q('max').val(c.maxTokens);
+    q('profilebox').toggle(c.mode === 'profile');
+    q('manualbox').toggle(c.mode === 'manual');
+    q('maxbox').toggle(c.mode !== 'follow');
+}
+
+// getCfg 每次返回“当前要编辑的那份配置对象”（可能因切换预设而变），没有则忽略
+function bindApiPanel(px, getCfg) {
+    const q = (n) => $(`#${px}_${n}`);
+    const edit = (fn) => {
+        const c = getCfg();
+        if (!c) return;
+        fillApiCfg(c);
+        fn(c);
+        saveSettings();
+    };
+    fillSelect(q('source'), API_SOURCES.map((x) => [x, x]), 'openai');
+    q('mode').on('change', function () {
+        const v = String($(this).val());
+        edit((c) => (c.mode = API_MODES.includes(v) ? v : 'follow'));
+        syncApiPanel(px, getCfg());
+    });
+    q('profile').on('change', function () {
+        const v = String($(this).val() || '');
+        edit((c) => {
+            c.profileId = v;
+            c.profileModel = ''; // 换配置时清掉模型覆盖，避免模型和配置对不上
+        });
+        q('pmodel').val('');
+    });
+    q('pmodel').on('input', function () {
+        const v = String($(this).val());
+        edit((c) => (c.profileModel = v));
+    });
+    q('pmodellist').on('change', function () {
+        const v = String($(this).val());
+        if (!v) return;
+        edit((c) => (c.profileModel = v));
+        q('pmodel').val(v);
+    });
+    q('url').on('input', function () {
+        const v = String($(this).val());
+        edit((c) => (c.url = v));
+    });
+    q('key').on('input', function () {
+        const v = String($(this).val());
+        edit((c) => (c.key = v));
+    });
+    q('source').on('change', function () {
+        const v = String($(this).val());
+        edit((c) => (c.source = v));
+    });
+    q('model').on('input', function () {
+        const v = String($(this).val());
+        edit((c) => (c.model = v));
+    });
+    q('modellist').on('change', function () {
+        const v = String($(this).val());
+        if (!v) return;
+        edit((c) => (c.model = v));
+        q('model').val(v);
+    });
+    q('max').on('input', function () {
+        const n = parseInt($(this).val(), 10);
+        if (!Number.isFinite(n) || n <= 0) return;
+        edit((c) => (c.maxTokens = n));
+    });
+    q('pfetch').on('click', async () => {
+        const c = getCfg();
+        if (!c) return toastr.info('先选一套预设', '总结助手');
+        const getModels = getTHApi('getModelList');
+        if (!getModels) return toastr.warning('没检测到酒馆助手，无法获取模型列表', '总结助手');
+        const prof = getProfiles().find((p) => p.id === c.profileId);
+        const r = await openModal({
+            heading: '获取模型列表',
+            message: '连接配置里的 Key 读不到，这里临时填一次地址和 Key，只用于这次获取，不会保存。',
+            fields: [
+                { key: 'url', label: 'API 地址', type: 'input', value: prof?.['api-url'] || lastFetchUrl },
+                { key: 'key', label: 'API Key', type: 'input', password: true, value: '' },
+            ],
+            buttons: [
+                { id: 'ok', label: '获取', primary: true },
+                { id: 'cancel', label: '取消' },
+            ],
+            escapeId: 'cancel',
+        });
+        if (r.id !== 'ok') return;
+        const url = r.values.url.trim();
+        if (!url) return toastr.warning('地址不能为空', '总结助手');
+        lastFetchUrl = url;
+        try {
+            const list = await getModels({ apiurl: url, key: r.values.key.trim() });
+            if (!Array.isArray(list) || !list.length) return toastr.warning('没有拉取到模型', '总结助手');
+            fillSelect(q('pmodellist'), [['', `（共 ${list.length} 个，点选）`], ...list.map((m) => [m, m])], '');
+            toastr.success(`拉取到 ${list.length} 个模型`, '总结助手');
+        } catch (err) {
+            console.error('[总结助手] 获取模型列表失败', err);
+            toastr.error(`获取失败：${err?.message || err}`, '总结助手');
+        }
+    });
+    q('fetch').on('click', async () => {
+        const c = getCfg();
+        if (!c) return toastr.info('先选一套预设', '总结助手');
+        const getModels = getTHApi('getModelList');
+        if (!getModels) return toastr.warning('没检测到酒馆助手，无法拉取模型列表', '总结助手');
+        if (!String(c.url).trim()) return toastr.warning('先填 API 地址', '总结助手');
+        try {
+            const list = await getModels({ apiurl: String(c.url).trim(), key: String(c.key).trim() });
+            if (!Array.isArray(list) || !list.length) return toastr.warning('没有拉取到模型', '总结助手');
+            fillSelect(q('modellist'), [['', `（共 ${list.length} 个，点选）`], ...list.map((m) => [m, m])], '');
+            toastr.success(`拉取到 ${list.length} 个模型`, '总结助手');
+        } catch (err) {
+            console.error('[总结助手] 拉取模型列表失败', err);
+            toastr.error(`拉取失败：${err?.message || err}`, '总结助手');
+        }
+    });
+}
+
+/* ---- 弹窗与拓展面板 ---- */
+
+// 弹窗挂在页面最外层，酒馆会把“点弹窗”当成“点了拓展面板外面”而收起面板；这里拦住这类事件，别让它冒泡出去
+function shieldOverlay(el) {
+    for (const t of ['mousedown', 'mouseup', 'click', 'touchstart', 'touchend', 'pointerdown', 'pointerup']) {
+        el.addEventListener(t, (e) => e.stopPropagation());
+    }
+}
+
+const isExtDrawerOpen = () => $('#rm_extensions_block').hasClass('openDrawer');
+
+// 保险：万一面板还是被收起了，关弹窗后把它重新打开
+function reopenExtDrawer(wasOpen) {
+    if (!wasOpen) return;
+    setTimeout(() => {
+        if (isExtDrawerOpen()) return;
+        $('#extensions-settings-button .drawer-toggle').trigger('click');
+    }, 200);
 }
 
 /* ---------------- 设置面板 ---------------- */
@@ -2593,6 +2822,10 @@ function buildPanel() {
               <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">
+              <label class="checkbox_label">
+                <input type="checkbox" id="l2_enabled">
+                <span>启用二级总结（关掉后不再弹提醒、不再询问绑定；手动打开勾选界面仍可用）</span>
+              </label>
               <label class="shelper-field">
                 <span>预设（记忆与聊天相关；切换聊天会自动切到它绑定的预设）</span>
                 <select id="l2_preset" class="text_pole"></select>
@@ -2608,6 +2841,7 @@ function buildPanel() {
                 <div id="l2_import" class="menu_button">导入预设</div>
               </div>
               <div id="l2_body" style="display:none">
+${apiPanelHtml('l2api', '这套预设生成二级总结用的 API（保存在预设里）')}
                 <div id="l2_bindinfo" class="shelper-status"></div>
                 <div class="shelper-row-grid">
                   <div id="l2_bind" class="menu_button">绑定当前聊天</div>
@@ -2670,10 +2904,11 @@ function buildPanel() {
               <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">
-              <div class="shelper-status">聊天用的 API 与上面「生成总结用的 API」相同；聊天记录存在这个浏览器里，可在窗口的「历史」里导出。</div>
+              <div class="shelper-status">聊天记录存在这个浏览器里，可在窗口的「历史」里导出。</div>
               <div class="shelper-row">
                 <div id="shelper_chat_open" class="menu_button">打开聊天窗口</div>
               </div>
+${apiPanelHtml('chatapi', '聊天用的 API')}
               <label class="shelper-field">
                 <span>聊天系统提示词</span>
                 <textarea id="shelper_chat_prompt" class="text_pole shelper-prompt" rows="6"></textarea>
@@ -2710,7 +2945,7 @@ function buildPanel() {
               <label class="shelper-field">
                 <span>摘要用的 API</span>
                 <select id="shelper_sum_mode" class="text_pole">
-                  <option value="same">和聊天相同</option>
+                  <option value="same">和聊天相同（聊天窗口上面选的 API）</option>
                   <option value="current">当前连接</option>
                   <option value="profile">连接配置</option>
                   <option value="manual">手动填写</option>
@@ -2903,6 +3138,7 @@ function buildPanel() {
         saveSettings();
     });
     $('#shelper_reload').on('click', async () => {
+        syncApiPanel('chatapi', getChatApi());
         loadProfiles();
         syncApiBox();
         loadBooks();
@@ -2922,6 +3158,8 @@ function buildPanel() {
     $('#shelper_batch').on('click', () => startBatch());
     bindL2Panel();
     renderL2();
+    bindApiPanel('chatapi', getChatApi);
+    syncApiPanel('chatapi', getChatApi());
     $('#shelper_chat_prompt').val(s.chatSystemPrompt).on('input', function () {
         s.chatSystemPrompt = String($(this).val());
         saveSettings();
@@ -3322,7 +3560,7 @@ async function chatGenerate() {
         const block = await buildBooksBlock(c, { fresh: true });
         const sys = chatSysText(block, c);
         const messages = [...(sys ? [{ role: 'system', content: sys }] : []), ...chatActiveMsgs(c).map((m) => ({ role: m.role, content: m.content }))];
-        const out = String((await callMessages(messages, id, ac.signal)) ?? '').trim();
+        const out = String((await callMessages(messages, id, ac.signal, chatCfg())) ?? '').trim();
         if (ac.signal.aborted) return;
         if (!out) throw new Error('模型返回了空内容');
         c.messages.push({ id: newPresetId(), role: 'assistant', content: out, time: Date.now() });
@@ -3529,6 +3767,7 @@ async function pickChatEntries(name) {
     const ex = new Set(chatCur.books[name]?.excluded || []);
     return await new Promise((resolve) => {
         const overlay = cEl('div', 'shelper-overlay');
+        shieldOverlay(overlay);
         const box = cEl('div', 'shelper-modal');
         box.appendChild(cEl('div', 'shelper-modal-title', `选择要让模型读的条目：${name}`));
         const body = cEl('div', 'shelper-modal-body');
@@ -3649,6 +3888,7 @@ async function openChatHistory() {
     if (chatBusy) return chatBusyHint();
     await chatLoadAll();
     const overlay = cEl('div', 'shelper-overlay');
+    shieldOverlay(overlay);
     const box = cEl('div', 'shelper-modal');
     box.appendChild(cEl('div', 'shelper-modal-title', '聊天历史'));
     const body = cEl('div', 'shelper-modal-body');
@@ -4010,6 +4250,7 @@ async function reviewChatProposal({ res, init = {} }) {
 
     return await new Promise((resolve) => {
         const overlay = cEl('div', 'shelper-overlay');
+        shieldOverlay(overlay);
         const box = cEl('div', 'shelper-modal');
         box.appendChild(cEl('div', 'shelper-modal-title', `审阅世界书修改 · ${items.length} 条`));
         const body = cEl('div', 'shelper-modal-body');
@@ -4269,6 +4510,17 @@ function makeProposalBar(m) {
 
 const CHAT_SUM_DEFAULTS = Object.freeze({ mode: 'same', profileId: '', profileModel: '', url: '', key: '', source: 'openai', model: '', maxTokens: 4096 });
 
+// 聊天窗口用的 API（v2.1.1）；follow = 跟随一级总结
+function getChatApi() {
+    const s = getSettings();
+    if (!s.chatApi || typeof s.chatApi !== 'object') s.chatApi = {};
+    return fillApiCfg(s.chatApi);
+}
+
+function chatCfg() {
+    return apiCfgRuntime(getChatApi(), '聊天用的 API ');
+}
+
 // 摘要用的 API 设置：same 同聊天 | current 当前连接 | profile 连接配置 | manual 手动填写
 function getChatSum() {
     const s = getSettings();
@@ -4281,7 +4533,6 @@ function getChatSum() {
 
 // 转成 callMessages 能用的配置
 function chatSumCfg() {
-    const s = getSettings();
     const u = getChatSum();
     const maxTokens = Number.isFinite(u.maxTokens) && u.maxTokens > 0 ? u.maxTokens : CHAT_SUM_DEFAULTS.maxTokens;
     if (u.mode === 'current') return { apiMode: 'current', apiMaxTokens: maxTokens };
@@ -4292,7 +4543,7 @@ function chatSumCfg() {
     if (u.mode === 'manual') {
         return { apiMode: 'custom', apiProfileId: '', apiUrl: u.url, apiKey: u.key, apiSource: u.source, apiModel: u.model, apiMaxTokens: maxTokens };
     }
-    return s;
+    return chatCfg();
 }
 
 const chatActiveMsgs = (c) => c.messages.filter((m) => !m.inSummary);

@@ -652,3 +652,49 @@
 .shelper-sumcard .shelper-msg-text {
     margin-top: 6px;
 }
+
+/* 二级总结勾选界面（v2.1.0）：占满屏幕高度，来源/目标两个条目框平分剩余空间；按钮排成两列 */
+.shelper-modal.shelper-l2sel {
+    height: calc(100vh - 24px);
+    height: calc(100dvh - 24px);
+    padding: 10px;
+}
+
+.shelper-l2sel .shelper-modal-body {
+    overflow: hidden;
+    gap: 4px;
+}
+
+.shelper-l2sel .shelper-l2sel-label {
+    flex: none;
+}
+
+.shelper-l2sel .shelper-sel-list {
+    flex: 1 1 0;
+    min-height: 0;
+    max-height: none;
+}
+
+.shelper-l2sel .shelper-sel-row {
+    padding: 3px 4px;
+}
+
+.shelper-l2sel .shelper-sel-main {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 8px;
+}
+
+.shelper-l2sel .shelper-sel-summary {
+    flex: none;
+    margin-top: 6px;
+    font-size: 0.85em;
+}
+
+.shelper-l2sel .shelper-l2sel-buttons {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    margin-top: 6px;
+}
