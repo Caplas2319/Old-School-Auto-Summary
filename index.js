@@ -1,4 +1,4 @@
-// Old-School-Auto-Summary v2.2.1（原「总结助手」；v1.x 为二级总结功能，v2.0.x 加入聊天窗口，v2.1.x 精简勾选界面 + 启用开关 + 二级总结/聊天窗口可单独选 API，v2.2.x 预设保存全部设置、预设栏移到最前、一级总结可折叠）
+// Old-School-Auto-Summary v2.2.2（原「总结助手」；v1.x 为二级总结功能，v2.0.x 加入聊天窗口，v2.1.x 精简勾选界面 + 启用开关 + 二级总结/聊天窗口可单独选 API，v2.2.x 预设保存全部设置、预设栏移到最前、一级总结可折叠、状态文字移到预设下、括号小字折叠为 ✨、摘要用的 API 也能拉取模型）
 // 达到阈值提醒 → 生成总结（优先酒馆助手 generateRaw）→ 可编辑弹窗 → 确认后写入世界书（复制模板条目）→ 隐藏已总结楼层
 
 const MODULE = 'summary_helper';
@@ -44,7 +44,7 @@ const API_SOURCES = ['openai', 'claude', 'openrouter', 'makersuite', 'vertexai',
 
 // 通用 API 选择（二级总结预设、聊天窗口共用）：follow 跟随一级总结 | current 当前连接 | profile 连接配置 | manual 手动填写
 const API_CFG_DEFAULTS = Object.freeze({ mode: 'follow', profileId: '', profileModel: '', url: '', key: '', source: 'openai', model: '', maxTokens: 4096 });
-const API_MODES = ['follow', 'current', 'profile', 'manual'];
+const API_MODES = ['follow', 'same', 'current', 'profile', 'manual']; // same 只给“摘要用的 API”用（和聊天相同）
 
 let flowActive = false;
 
@@ -2556,12 +2556,12 @@ function apiCfgRuntime(u, where) {
     return getSettings();
 }
 
-function apiPanelHtml(px, label) {
+function apiPanelHtml(px, label, sameAsChat = false) {
     return `
               <label class="shelper-field">
                 <span>${label}</span>
                 <select id="${px}_mode" class="text_pole">
-                  <option value="follow">跟随一级总结的 API</option>
+                  ${sameAsChat ? '<option value="same">和聊天相同（聊天窗口上面选的 API）</option>' : '<option value="follow">跟随一级总结的 API</option>'}
                   <option value="current">当前连接</option>
                   <option value="profile">连接配置</option>
                   <option value="manual">手动填写</option>
@@ -2633,7 +2633,7 @@ function syncApiPanel(px, c) {
     q('max').val(c.maxTokens);
     q('profilebox').toggle(c.mode === 'profile');
     q('manualbox').toggle(c.mode === 'manual');
-    q('maxbox').toggle(c.mode !== 'follow');
+    q('maxbox').toggle(c.mode !== 'follow' && c.mode !== 'same');
 }
 
 // getCfg 每次返回“当前要编辑的那份配置对象”（可能因切换预设而变），没有则忽略
@@ -2770,6 +2770,42 @@ function reopenExtDrawer(wasOpen) {
 
 /* ---------------- 设置面板 ---------------- */
 
+// 标签里全角括号的小字：平时折叠成 ✨，点一下展开，再点一下收起
+function foldHints(root) {
+    root.find('label > span').each(function () {
+        const el = this;
+        if (el.children.length || el.dataset.hintFolded) return;
+        const text = el.textContent;
+        const re = /（([^（）]+)）/g;
+        if (!re.test(text)) return;
+        re.lastIndex = 0;
+        el.dataset.hintFolded = '1';
+        el.textContent = '';
+        let last = 0;
+        let m;
+        while ((m = re.exec(text))) {
+            el.append(document.createTextNode(text.slice(last, m.index)));
+            const star = document.createElement('span');
+            star.className = 'shelper-hint-star';
+            star.textContent = '✨';
+            const note = document.createElement('span');
+            note.className = 'shelper-hint-text';
+            note.textContent = `（${m[1]}）`;
+            note.style.display = 'none';
+            star.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const open = note.style.display === 'none';
+                note.style.display = open ? '' : 'none';
+                star.classList.toggle('open', open);
+            });
+            el.append(star, note);
+            last = m.index + m[0].length;
+        }
+        el.append(document.createTextNode(text.slice(last)));
+    });
+}
+
 function setStatus(text) {
     const el = document.getElementById('shelper_status');
     if (el) el.textContent = text;
@@ -2871,6 +2907,7 @@ function buildPanel() {
               <div id="l2_unbind" class="menu_button">解除当前聊天绑定</div>
             </div>
           </div>
+          <div id="shelper_status" class="shelper-status"></div>
           <div class="inline-drawer shelper-l2">
             <div class="inline-drawer-toggle inline-drawer-header">
               <b>一级总结</b>
@@ -3077,54 +3114,14 @@ ${apiPanelHtml('chatapi', '聊天用的 API')}
               <div class="shelper-row">
                 <div id="shelper_chat_sumprompt_reset" class="menu_button">恢复默认摘要提示词</div>
               </div>
-              <label class="shelper-field">
-                <span>摘要用的 API</span>
-                <select id="shelper_sum_mode" class="text_pole">
-                  <option value="same">和聊天相同（聊天窗口上面选的 API）</option>
-                  <option value="current">当前连接</option>
-                  <option value="profile">连接配置</option>
-                  <option value="manual">手动填写</option>
-                </select>
-              </label>
-              <div id="shelper_sum_profilebox" style="display:none">
-                <label class="shelper-field">
-                  <span>连接配置</span>
-                  <select id="shelper_sum_profile" class="text_pole"></select>
-                </label>
-                <label class="shelper-field">
-                  <span>模型（留空 = 用所选配置自带的模型）</span>
-                  <input type="text" id="shelper_sum_pmodel" class="text_pole">
-                </label>
-              </div>
-              <div id="shelper_sum_manualbox" style="display:none">
-                <label class="shelper-field">
-                  <span>API 地址</span>
-                  <input type="text" id="shelper_sum_url" class="text_pole" placeholder="https://.../v1">
-                </label>
-                <label class="shelper-field">
-                  <span>API Key</span>
-                  <input type="password" id="shelper_sum_key" class="text_pole" autocomplete="off">
-                </label>
-                <label class="shelper-field">
-                  <span>来源类型</span>
-                  <select id="shelper_sum_source" class="text_pole"></select>
-                </label>
-                <label class="shelper-field">
-                  <span>模型</span>
-                  <input type="text" id="shelper_sum_model" class="text_pole">
-                </label>
-              </div>
-              <label class="shelper-field" id="shelper_sum_maxbox" style="display:none">
-                <span>摘要最大输出 token</span>
-                <input type="number" id="shelper_sum_max" class="text_pole" min="256" step="256">
-              </label>
+${apiPanelHtml('shelper_sum', '摘要用的 API', true)}
             </div>
           </div>
-          <div id="shelper_status" class="shelper-status"></div>
         </div>
       </div>
     </div>`;
     $('#extensions_settings2').append(html);
+    foldHints($('.shelper-settings'));
 
     $('#shelper_enabled').prop('checked', s.enabled).on('change', function () {
         s.enabled = $(this).prop('checked');
@@ -3347,57 +3344,8 @@ ${apiPanelHtml('chatapi', '聊天用的 API')}
         $('#shelper_chat_sumprompt').val(DEFAULT_CHAT_SUM_PROMPT);
         saveSettings();
     });
-    const sum = getChatSum();
-    const syncSumBoxes = () => {
-        $('#shelper_sum_profilebox').toggle(sum.mode === 'profile');
-        $('#shelper_sum_manualbox').toggle(sum.mode === 'manual');
-        $('#shelper_sum_maxbox').toggle(sum.mode !== 'same');
-    };
-    const loadSumProfiles = () => {
-        const profiles = getProfiles();
-        const options = [['', profiles.length ? '（请选择）' : '（没找到连接配置）'], ...profiles.map((p) => [p.id, p.name || p.id])];
-        if (sum.profileId && !profiles.some((p) => p.id === sum.profileId)) options.push([sum.profileId, '（所选配置已不存在）']);
-        fillSelect($('#shelper_sum_profile'), options, sum.profileId);
-    };
-    fillSelect($('#shelper_sum_source'), API_SOURCES.map((x) => [x, x]), sum.source);
-    $('#shelper_sum_mode').val(sum.mode).on('change', function () {
-        sum.mode = String($(this).val());
-        saveSettings();
-        if (sum.mode === 'profile') loadSumProfiles();
-        syncSumBoxes();
-    });
-    $('#shelper_sum_profile').on('change', function () {
-        sum.profileId = String($(this).val() || '');
-        saveSettings();
-    });
-    $('#shelper_sum_pmodel').val(sum.profileModel).on('input', function () {
-        sum.profileModel = String($(this).val());
-        saveSettings();
-    });
-    $('#shelper_sum_url').val(sum.url).on('input', function () {
-        sum.url = String($(this).val());
-        saveSettings();
-    });
-    $('#shelper_sum_key').val(sum.key).on('input', function () {
-        sum.key = String($(this).val());
-        saveSettings();
-    });
-    $('#shelper_sum_source').on('change', function () {
-        sum.source = String($(this).val());
-        saveSettings();
-    });
-    $('#shelper_sum_model').val(sum.model).on('input', function () {
-        sum.model = String($(this).val());
-        saveSettings();
-    });
-    $('#shelper_sum_max').val(sum.maxTokens).on('input', function () {
-        const n = parseInt($(this).val(), 10);
-        if (!Number.isFinite(n) || n <= 0) return;
-        sum.maxTokens = n;
-        saveSettings();
-    });
-    loadSumProfiles();
-    syncSumBoxes();
+    bindApiPanel('shelper_sum', getChatSum);
+    syncApiPanel('shelper_sum', getChatSum());
     // 切换预设后，把一级、聊天的设置重新填回界面
     syncMainPanelFn = () => {
         $('#shelper_threshold').val(s.tokenThreshold);
@@ -3421,15 +3369,7 @@ ${apiPanelHtml('chatapi', '聊天用的 API')}
         $('#shelper_chat_auto').prop('checked', s.chatAutoCompress);
         $('#shelper_chat_keep').val(s.chatKeepLast);
         $('#shelper_chat_sumprompt').val(s.chatSumPrompt);
-        $('#shelper_sum_mode').val(sum.mode);
-        $('#shelper_sum_pmodel').val(sum.profileModel);
-        $('#shelper_sum_url').val(sum.url);
-        $('#shelper_sum_key').val(sum.key);
-        $('#shelper_sum_source').val(sum.source);
-        $('#shelper_sum_model').val(sum.model);
-        $('#shelper_sum_max').val(sum.maxTokens);
-        loadSumProfiles();
-        syncSumBoxes();
+        syncApiPanel('shelper_sum', getChatSum());
         syncApiPanel('chatapi', getChatApi());
         scheduleChatTokens();
         refreshStatus();

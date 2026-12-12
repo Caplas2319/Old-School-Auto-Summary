@@ -703,3 +703,20 @@
 #shelper_status {
     white-space: pre-line;
 }
+
+/* 括号小字折叠（v2.2.2）：✨ 点一下展开，再点收起 */
+.shelper-hint-star {
+    cursor: pointer;
+    margin: 0 2px 0 4px;
+    user-select: none;
+    opacity: 0.75;
+}
+
+.shelper-hint-star.open {
+    opacity: 1;
+}
+
+.shelper-hint-text {
+    opacity: 0.8;
+    font-size: 0.9em;
+}
