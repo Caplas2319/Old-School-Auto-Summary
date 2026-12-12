@@ -698,3 +698,8 @@
     gap: 6px;
     margin-top: 6px;
 }
+
+/* 状态文字按行显示（v2.2.0） */
+#shelper_status {
+    white-space: pre-line;
+}

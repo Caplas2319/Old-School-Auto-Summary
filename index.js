@@ -1,4 +1,4 @@
-// Old-School-Auto-Summary v2.1.1（原「总结助手」；v1.x 为二级总结功能，v2.0.x 加入聊天窗口，v2.1.0 精简勾选界面 + 启用开关，v2.1.1 二级总结/聊天窗口可单独选 API）
+// Old-School-Auto-Summary v2.2.1（原「总结助手」；v1.x 为二级总结功能，v2.0.x 加入聊天窗口，v2.1.x 精简勾选界面 + 启用开关 + 二级总结/聊天窗口可单独选 API，v2.2.x 预设保存全部设置、预设栏移到最前、一级总结可折叠）
 // 达到阈值提醒 → 生成总结（优先酒馆助手 generateRaw）→ 可编辑弹窗 → 确认后写入世界书（复制模板条目）→ 隐藏已总结楼层
 
 const MODULE = 'summary_helper';
@@ -63,7 +63,71 @@ function getSettings() {
     return extensionSettings[MODULE];
 }
 
+/* ---- 预设保存全部设置（v2.2.0）：当前设置是“工作副本”，每次保存都同步记进正在用的预设；切换预设时把预设里的设置套回来 ---- */
+
+const PRESET_L1_KEYS = ['tokenThreshold', 'keepLast', 'summaryPrompt', 'worldbookName', 'templateUid', 'nextOrder', 'apiMode', 'apiUrl', 'apiKey', 'apiSource', 'apiModel', 'apiProfileId', 'apiProfileModel', 'apiMaxTokens'];
+const PRESET_CHAT_KEYS = ['chatSystemPrompt', 'chatProposalPrompt', 'chatMaxTokens', 'chatAutoCompress', 'chatKeepLast', 'chatSumPrompt', 'chatApi', 'chatSum'];
+let syncMainPanelFn = null; // 把一级、聊天的设置重新填回界面（buildPanel 里赋值）
+
+function pickSettings(s, keys) {
+    const o = {};
+    for (const k of keys) if (s[k] !== undefined) o[k] = structuredClone(s[k]);
+    return o;
+}
+
+// 把当前设置记进正在用的预设
+function mirrorActivePreset() {
+    const s = getSettings();
+    const l2 = s.l2;
+    if (!l2 || !Array.isArray(l2.presets)) return;
+    const p = l2.presets.find((x) => x.id === l2.activeId);
+    if (!p) return;
+    p.l1 = pickSettings(s, PRESET_L1_KEYS);
+    p.chat = pickSettings(s, PRESET_CHAT_KEYS);
+}
+
+// 把预设里的设置套回当前设置；老预设没有记过就保持当前设置不动（下次保存时记下来）
+function applyPresetSettings(p) {
+    const s = getSettings();
+    if (p.l1 && typeof p.l1 === 'object') {
+        for (const k of PRESET_L1_KEYS) if (Object.hasOwn(p.l1, k)) s[k] = structuredClone(p.l1[k]);
+    }
+    if (p.chat && typeof p.chat === 'object') {
+        for (const k of PRESET_CHAT_KEYS) {
+            if (!Object.hasOwn(p.chat, k)) continue;
+            if (k === 'chatSum') {
+                const target = getChatSum(); // 就地改，界面里拿着的是同一个对象
+                for (const key of Object.keys(target)) delete target[key];
+                Object.assign(target, structuredClone(p.chat[k]));
+            } else {
+                s[k] = structuredClone(p.chat[k]);
+            }
+        }
+    }
+}
+
+// 切换正在用的预设：先把当前设置记进旧预设，再套上新预设的设置
+function switchPreset(id) {
+    const l2 = getL2();
+    if (l2.activeId === id) return;
+    mirrorActivePreset();
+    l2.activeId = id;
+    const p = getActivePreset();
+    if (p) applyPresetSettings(p);
+    saveSettings();
+    try {
+        syncMainPanelFn?.();
+    } catch (err) {
+        console.warn('[总结助手] 刷新设置界面失败', err);
+    }
+}
+
 function saveSettings() {
+    try {
+        mirrorActivePreset();
+    } catch (err) {
+        console.warn('[总结助手] 同步预设失败', err);
+    }
     SillyTavern.getContext().saveSettingsDebounced();
 }
 
@@ -1007,7 +1071,7 @@ async function askBindForChat(chatId) {
         id = addPreset(name).id;
     }
     if (!l2.presets.some((p) => p.id === id)) return;
-    l2.activeId = id;
+    switchPreset(id);
     if (r.id === 'bind') l2.bindings[chatId] = id;
     saveSettings();
     renderL2();
@@ -1026,7 +1090,7 @@ async function onChatChanged() {
         if (boundId) {
             const p = l2.presets.find((x) => x.id === boundId);
             if (p) {
-                l2.activeId = p.id;
+                switchPreset(p.id);
                 saveSettings();
                 renderL2();
                 warnMissingBooks(p);
@@ -1065,10 +1129,13 @@ async function renderL2Templates(p) {
     const options = [['', '（不选，写入时再选）']];
     let value = '';
     const getWorldbook = getTHApi('getWorldbook');
+    if (!p.targetBook) options[0][1] = '（先选好目标书，这里会列出它的条目）';
+    else if (!getWorldbook) options[0][1] = '（没检测到酒馆助手，读不到目标书条目）';
     if (p.targetBook && getWorldbook) {
         try {
             const entries = await getWorldbook(p.targetBook);
             for (const e of entries) options.push([String(e.uid), e.name || `(无标题 #${e.uid})`]);
+            if (!entries.length) options[0][1] = '（目标书里还没有条目，先在里面建一条当模板）';
             if (p.templateUid != null) {
                 if (entries.some((e) => e.uid === p.templateUid)) value = String(p.templateUid);
                 else {
@@ -1097,6 +1164,7 @@ function renderL2() {
         p ? p.id : '',
     );
     $('#l2_body').toggle(!!p);
+    $('#l2_bindbox').toggle(!!p);
     if (!p) return;
 
     const chatId = getChatId();
@@ -1121,6 +1189,13 @@ function renderL2() {
 
 function bindL2Panel() {
     bindL2Backups();
+    // 展开二级总结时重新读一次目标书的条目（酒馆助手可能比本拓展晚加载）
+    $('#l2_header').on('click', () =>
+        setTimeout(() => {
+            const p = getActivePreset();
+            if (p) renderL2Templates(p);
+        }, 80),
+    );
     bindApiPanel('l2api', () => getActivePreset()?.api);
     $('#l2_enabled').on('change', function () {
         const l2 = getL2();
@@ -1129,8 +1204,7 @@ function bindL2Panel() {
         if (l2.enabled) setTimeout(checkL2Trigger, 300);
     });
     $('#l2_preset').on('change', function () {
-        getL2().activeId = String($(this).val() || '');
-        saveSettings();
+        switchPreset(String($(this).val() || ''));
         renderL2();
         const p = getActivePreset();
         if (p) warnMissingBooks(p);
@@ -1180,7 +1254,7 @@ function bindL2Panel() {
         l2.presets = l2.presets.filter((x) => x.id !== p.id);
         for (const k of Object.keys(l2.bindings)) if (l2.bindings[k] === p.id) delete l2.bindings[k];
         const nextId = l2.bindings[getChatId()];
-        l2.activeId = l2.presets.some((x) => x.id === nextId) ? nextId : '';
+        switchPreset(l2.presets.some((x) => x.id === nextId) ? nextId : '');
         saveSettings();
         renderL2();
     });
@@ -2297,7 +2371,55 @@ function sanitizePreset(raw) {
         startOrder: num(raw.startOrder, d.startOrder),
         closeSource: typeof raw.closeSource === 'boolean' ? raw.closeSource : d.closeSource,
         api: sanitizeApiCfg(raw.api),
+        l1: sanitizePresetL1(raw.l1),
+        chat: sanitizePresetChat(raw.chat),
     };
+}
+
+function typedOk(v, d) {
+    return typeof v === typeof d && (typeof v !== 'number' || Number.isFinite(v));
+}
+
+function sanitizePresetL1(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const o = {};
+    for (const k of PRESET_L1_KEYS) {
+        const v = raw[k];
+        if (k === 'templateUid') {
+            if (v === null || (typeof v === 'number' && Number.isFinite(v))) o[k] = v;
+        } else if (typedOk(v, DEFAULTS[k])) o[k] = v;
+    }
+    return o;
+}
+
+function sanitizePresetChat(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const o = {};
+    for (const k of PRESET_CHAT_KEYS) {
+        if (k === 'chatApi') {
+            if (raw.chatApi && typeof raw.chatApi === 'object') o.chatApi = sanitizeApiCfg(raw.chatApi);
+        } else if (k === 'chatSum') {
+            if (raw.chatSum && typeof raw.chatSum === 'object') {
+                const t = { ...CHAT_SUM_DEFAULTS };
+                for (const key of Object.keys(CHAT_SUM_DEFAULTS)) if (typedOk(raw.chatSum[key], CHAT_SUM_DEFAULTS[key])) t[key] = raw.chatSum[key];
+                if (!['same', 'current', 'profile', 'manual'].includes(t.mode)) t.mode = 'same';
+                o.chatSum = t;
+            }
+        } else if (typedOk(raw[k], DEFAULTS[k])) o[k] = raw[k];
+    }
+    return o;
+}
+
+// 导出时清掉所有 API Key
+function scrubPresetForExport(rest) {
+    const o = structuredClone(rest);
+    if (o.api) o.api.key = '';
+    if (o.l1) o.l1.apiKey = '';
+    if (o.chat) {
+        if (o.chat.chatApi) o.chat.chatApi.key = '';
+        if (o.chat.chatSum) o.chat.chatSum.key = '';
+    }
+    return o;
 }
 
 function sanitizeApiCfg(raw) {
@@ -2329,17 +2451,18 @@ function importL2PresetsFromText(text) {
         names.add(name);
         l2.presets.push({ ...c, name, id: newPresetId() });
     }
-    if (!l2.presets.some((p) => p.id === l2.activeId)) l2.activeId = l2.presets[0].id;
+    if (!l2.presets.some((p) => p.id === l2.activeId)) switchPreset(l2.presets[0].id);
     saveSettings();
     return clean.length;
 }
 
 async function exportL2Presets() {
+    mirrorActivePreset();
     const l2 = getL2();
     if (!l2.presets.length) return toastr.info('还没有预设可导出', '总结助手');
     const r = await openModal({
         heading: '导出预设',
-        message: '预设里记的是世界书名称、提示词、API 设置等；聊天绑定不会导出，API Key 也不会导出（导入后需要重新填）。',
+        message: '预设里记的是总结助手的全部设置（一级、二级、聊天：世界书名称、提示词、API 设置等）；聊天绑定不会导出，API Key 也不会导出（导入后需要重新填）。',
         fields: [
             {
                 key: 'which',
@@ -2358,7 +2481,7 @@ async function exportL2Presets() {
     });
     if (r.id === 'cancel') return;
     const list = r.values.which === '__all' ? l2.presets : l2.presets.filter((p) => p.id === r.values.which);
-    const json = JSON.stringify({ type: L2_PRESET_FILE_TYPE, version: 1, presets: list.map(({ id, ...rest }) => ({ ...rest, api: { ...(rest.api || {}), key: '' } })) }, null, 2);
+    const json = JSON.stringify({ type: L2_PRESET_FILE_TYPE, version: 1, presets: list.map(({ id, ...rest }) => scrubPresetForExport(rest)) }, null, 2);
     if (r.id === 'file') {
         downloadText(`${L2_PRESET_FILE_TYPE}-${fmtTime(Date.now()).replace(/[ :]/g, '-')}.json`, json);
         return;
@@ -2658,11 +2781,13 @@ async function refreshStatus() {
         const meta = getMeta();
         const { floors, tokens } = await countPending(meta);
         setStatus(
-            `未总结的可见楼层 ${floors} 层，约 ${tokens} token（触发值 ${s.tokenThreshold}）；已总结 ${meta.summarizedUpTo} 层` +
-                (meta.draft ? '；有未完成的草稿' : '') +
-                `；酒馆助手：${getTH() ? '已检测到' : '未检测到（用原生生成）'}` +
-                `；目标世界书：${s.worldbookName || '未选择'}` +
-                `；生成用：${s.apiMode === 'custom' ? (s.apiProfileId ? '连接配置' + (s.apiProfileModel ? `（模型 ${s.apiProfileModel}）` : '') : '额外 API') : '当前连接'}`,
+            [
+                `未总结的可见楼层 ${floors} 层，约 ${tokens} token（触发值 ${s.tokenThreshold}）；`,
+                `已总结 ${meta.summarizedUpTo} 层${meta.draft ? '；有未完成的草稿' : ''}；`,
+                `酒馆助手：${getTH() ? '已检测到' : '未检测到（用原生生成）'}；`,
+                `目标世界书：${s.worldbookName || '未选择'}；`,
+                `生成用：${s.apiMode === 'custom' ? (s.apiProfileId ? '连接配置' + (s.apiProfileModel ? `（模型 ${s.apiProfileModel}）` : '') : '额外 API') : '当前连接'}`,
+            ].join('\n'),
         );
     } catch (err) {
         console.error('[总结助手] 统计失败', err);
@@ -2725,6 +2850,33 @@ function buildPanel() {
             <input type="checkbox" id="shelper_enabled">
             <span>启用</span>
           </label>
+          <label class="shelper-field">
+            <span>预设（保存总结助手的全部设置：一级、二级、聊天；与聊天绑定，切换聊天会自动切到它绑定的预设）</span>
+            <select id="l2_preset" class="text_pole"></select>
+          </label>
+          <div class="shelper-row-grid">
+            <div id="l2_new" class="menu_button">新建</div>
+            <div id="l2_copy" class="menu_button">复制</div>
+            <div id="l2_rename" class="menu_button">重命名</div>
+            <div id="l2_del" class="menu_button">删除</div>
+          </div>
+          <div class="shelper-row-grid">
+            <div id="l2_export" class="menu_button">导出预设</div>
+            <div id="l2_import" class="menu_button">导入预设</div>
+          </div>
+          <div id="l2_bindbox" style="display:none">
+            <div id="l2_bindinfo" class="shelper-status"></div>
+            <div class="shelper-row-grid">
+              <div id="l2_bind" class="menu_button">绑定当前聊天</div>
+              <div id="l2_unbind" class="menu_button">解除当前聊天绑定</div>
+            </div>
+          </div>
+          <div class="inline-drawer shelper-l2">
+            <div class="inline-drawer-toggle inline-drawer-header">
+              <b>一级总结</b>
+              <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+            </div>
+            <div class="inline-drawer-content">
           <label class="shelper-field">
             <span>触发 token 数</span>
             <input type="number" id="shelper_threshold" class="text_pole" min="1000" step="500">
@@ -2816,8 +2968,10 @@ function buildPanel() {
             <div id="shelper_reset" class="menu_button">恢复默认提示词</div>
             <div id="shelper_clear" class="menu_button">重置本聊天的总结进度</div>
           </div>
+            </div>
+          </div>
           <div class="inline-drawer shelper-l2">
-            <div class="inline-drawer-toggle inline-drawer-header">
+            <div id="l2_header" class="inline-drawer-toggle inline-drawer-header">
               <b>二级总结</b>
               <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
@@ -2826,27 +2980,7 @@ function buildPanel() {
                 <input type="checkbox" id="l2_enabled">
                 <span>启用二级总结（关掉后不再弹提醒、不再询问绑定；手动打开勾选界面仍可用）</span>
               </label>
-              <label class="shelper-field">
-                <span>预设（记忆与聊天相关；切换聊天会自动切到它绑定的预设）</span>
-                <select id="l2_preset" class="text_pole"></select>
-              </label>
-              <div class="shelper-row-grid">
-                <div id="l2_new" class="menu_button">新建</div>
-                <div id="l2_copy" class="menu_button">复制</div>
-                <div id="l2_rename" class="menu_button">重命名</div>
-                <div id="l2_del" class="menu_button">删除</div>
-              </div>
-              <div class="shelper-row-grid">
-                <div id="l2_export" class="menu_button">导出预设</div>
-                <div id="l2_import" class="menu_button">导入预设</div>
-              </div>
               <div id="l2_body" style="display:none">
-${apiPanelHtml('l2api', '这套预设生成二级总结用的 API（保存在预设里）')}
-                <div id="l2_bindinfo" class="shelper-status"></div>
-                <div class="shelper-row-grid">
-                  <div id="l2_bind" class="menu_button">绑定当前聊天</div>
-                  <div id="l2_unbind" class="menu_button">解除当前聊天绑定</div>
-                </div>
                 <label class="shelper-field">
                   <span>来源书（一级总结所在的世界书）</span>
                   <select id="l2_src" class="text_pole"></select>
@@ -2866,6 +3000,7 @@ ${apiPanelHtml('l2api', '这套预设生成二级总结用的 API（保存在预
                 <div class="shelper-row">
                   <div id="l2_prompt_reset" class="menu_button">恢复默认提示词</div>
                 </div>
+${apiPanelHtml('l2api', '生成总结用的 API（保存在预设里）')}
                 <label class="shelper-field">
                   <span>触发条数（来源书里已启用的条目数达到它时弹出提醒；0 = 不提醒）</span>
                   <input type="number" id="l2_trigger" class="text_pole" min="0" step="1">
@@ -3263,6 +3398,42 @@ ${apiPanelHtml('chatapi', '聊天用的 API')}
     });
     loadSumProfiles();
     syncSumBoxes();
+    // 切换预设后，把一级、聊天的设置重新填回界面
+    syncMainPanelFn = () => {
+        $('#shelper_threshold').val(s.tokenThreshold);
+        $('#shelper_keep').val(s.keepLast);
+        $('#shelper_prompt').val(s.summaryPrompt);
+        $('#shelper_apimode').val(s.apiMode);
+        $('#shelper_maxtokens').val(s.apiMaxTokens);
+        $('#shelper_pmodel').val(s.apiProfileModel);
+        $('#shelper_apiurl').val(s.apiUrl);
+        $('#shelper_apikey').val(s.apiKey);
+        $('#shelper_apisource').val(s.apiSource);
+        $('#shelper_apimodel').val(s.apiModel);
+        $('#shelper_order').val(s.nextOrder);
+        loadProfiles();
+        syncApiBox();
+        loadBooks();
+        loadTemplates();
+        $('#shelper_chat_prompt').val(s.chatSystemPrompt);
+        $('#shelper_chat_proposal').val(s.chatProposalPrompt);
+        $('#shelper_chat_max').val(s.chatMaxTokens);
+        $('#shelper_chat_auto').prop('checked', s.chatAutoCompress);
+        $('#shelper_chat_keep').val(s.chatKeepLast);
+        $('#shelper_chat_sumprompt').val(s.chatSumPrompt);
+        $('#shelper_sum_mode').val(sum.mode);
+        $('#shelper_sum_pmodel').val(sum.profileModel);
+        $('#shelper_sum_url').val(sum.url);
+        $('#shelper_sum_key').val(sum.key);
+        $('#shelper_sum_source').val(sum.source);
+        $('#shelper_sum_model').val(sum.model);
+        $('#shelper_sum_max').val(sum.maxTokens);
+        loadSumProfiles();
+        syncSumBoxes();
+        syncApiPanel('chatapi', getChatApi());
+        scheduleChatTokens();
+        refreshStatus();
+    };
     $('#shelper_chat_open').on('click', () => openChatWindow());
     $('#shelper_clear').on('click', async () => {
         if (!window.confirm('清空本聊天已保存的总结、草稿和进度？')) return;
@@ -3984,6 +4155,7 @@ async function openChatWindow() {
         if (!chatCur || (!chatBusy && chatCur.presetId !== chatPresetKey())) chatCur = chatPickInitial();
 
         const overlay = cEl('div', 'shelper-chat-overlay');
+        shieldOverlay(overlay);
         const win = cEl('div', 'shelper-chat');
 
         const head = cEl('div', 'shelper-chat-head');
