@@ -10,6 +10,12 @@ const DEFAULT_PROMPT =
 const DEFAULT_CHAT_PROMPT =
     '你是协助整理 SillyTavern 世界书的助手。用户会提供若干世界书的条目（带书名与 uid）和自己整理好的资料，请与用户讨论如何拆分、归类、改写，并按用户的要求给出内容。';
 
+const DEFAULT_CHAT_SUB_PROMPT =
+    '你是负责批量处理世界书的副助手：按用户的指令逐条处理指定的条目，处理完用简短文字汇报每一条做了什么；需要写入时附上修改提议。';
+
+const DEFAULT_CHAT_MEMO_PROMPT =
+    '你有一个备忘录，可以跨聊天记事和读取。需要读取、新建、改写、追加或删除时，在回复里附一个 ```memo 代码块，内容是数组，元素形如 {"op":"read","name":"名称"}、{"op":"write","name":"名称","content":"全文","resident":true 或 false,"summary":"一句话说明"}、{"op":"append","name":"名称","content":"追加内容"}、{"op":"delete","name":"名称"}。resident 为 true 的备忘录每次都在上下文里；其余只列目录，要看全文先 read，系统会把内容发给你。「用户便签」由用户维护，只读。';
+
 const DEFAULT_CHAT_PROPOSAL_PROMPT =
     '需要新建或修改世界书条目时，在回复里附一个 ```json 代码块，内容是数组，每个元素包含：book（书名，取自上面出现过的某本）、action（update 或 create）、uid（update 时填该书里已有条目的 uid 数字）、title、type（blue 常驻 或 green 关键词触发）、keys（触发词字符串数组，绿灯必填）、content（条目全文）。用户只是讨论时用普通文字回复；用户要条目时再附代码块。';
 
@@ -32,19 +38,28 @@ const DEFAULTS = Object.freeze({
     apiProfileId: '', // 额外 API 下选的“连接配置”id；空则用下面手动填的
     apiProfileModel: '', // 选了连接配置时覆盖其模型；空则用配置自带的
     apiMaxTokens: 4096, // 额外 API（连接配置或手动）的最大输出 token
-    chatSystemPrompt: DEFAULT_CHAT_PROMPT, // 聊天窗口的系统提示词
+    chatSystemPrompt: DEFAULT_CHAT_PROMPT, // 主助手的系统提示词
+    chatSystemPromptSub: DEFAULT_CHAT_SUB_PROMPT, // 副助手的系统提示词
+    chatMemoOn: true, // 启用备忘录
+    chatMemoPrompt: DEFAULT_CHAT_MEMO_PROMPT, // 备忘录用法说明
+    memoNotes: '', // 用户便签（只有用户能改）
+    memoShared: true, // 两个助手共用全部备忘录；关 = 各看自己写的 + 标了共用的
     chatProposalPrompt: DEFAULT_CHAT_PROPOSAL_PROMPT, // 告诉模型怎样给出世界书修改提议
     chatMaxTokens: 60000, // 聊天上下文上限（token），0 = 不限制
     chatAutoCompress: true, // 超过上限时自动压缩较早的聊天
     chatKeepLast: 4, // 压缩时至少保留最近几条消息
     chatSumPrompt: DEFAULT_CHAT_SUM_PROMPT, // 摘要提示词
+    chatEntryFixed: true, // 聊天窗口建条目：开 = 位置/深度按下面的设置；关 = 模型可在提议里自己写位置与深度（没写的仍用下面的设置）
+    chatEntryPos: 'depth_system', // 条目位置
+    chatEntryDepth: 998, // @D 深度
+    chatEntryNoRecurse: true, // 不可递归
 });
 
 const API_SOURCES = ['openai', 'claude', 'openrouter', 'makersuite', 'vertexai', 'azure_openai', 'custom', 'deepseek', 'xai'];
 
 // 通用 API 选择（二级总结预设、聊天窗口共用）：follow 跟随一级总结 | current 当前连接 | profile 连接配置 | manual 手动填写
 const API_CFG_DEFAULTS = Object.freeze({ mode: 'follow', profileId: '', profileModel: '', url: '', key: '', source: 'openai', model: '', maxTokens: 4096 });
-const API_MODES = ['follow', 'same', 'current', 'profile', 'manual']; // same 只给“摘要用的 API”用（和聊天相同）
+const API_MODES = ['follow', 'same', 'sub', 'current', 'profile', 'manual']; // same 只给“摘要用的 API”用（和聊天相同）
 
 let flowActive = false;
 
@@ -66,7 +81,7 @@ function getSettings() {
 /* ---- 预设保存全部设置（v2.2.0）：当前设置是“工作副本”，每次保存都同步记进正在用的预设；切换预设时把预设里的设置套回来 ---- */
 
 const PRESET_L1_KEYS = ['tokenThreshold', 'keepLast', 'summaryPrompt', 'worldbookName', 'templateUid', 'nextOrder', 'apiMode', 'apiUrl', 'apiKey', 'apiSource', 'apiModel', 'apiProfileId', 'apiProfileModel', 'apiMaxTokens'];
-const PRESET_CHAT_KEYS = ['chatSystemPrompt', 'chatProposalPrompt', 'chatMaxTokens', 'chatAutoCompress', 'chatKeepLast', 'chatSumPrompt', 'chatApi', 'chatSum'];
+const PRESET_CHAT_KEYS = ['chatSystemPrompt', 'chatSystemPromptSub', 'chatMemoOn', 'chatMemoPrompt', 'chatApiSub', 'chatProposalPrompt', 'chatMaxTokens', 'chatAutoCompress', 'chatKeepLast', 'chatSumPrompt', 'chatEntryFixed', 'chatEntryPos', 'chatEntryDepth', 'chatEntryNoRecurse', 'chatApi', 'chatSum'];
 let syncMainPanelFn = null; // 把一级、聊天的设置重新填回界面（buildPanel 里赋值）
 
 function pickSettings(s, keys) {
@@ -477,6 +492,40 @@ function defaultEntry(name, text, order) {
         position: { type: 'at_depth', role: 'system', depth: 998, order },
         content: text,
     };
+}
+
+// 聊天窗口建条目用：位置、深度、顺序、不可递归全部来自设置（开关关闭时，模型提议里写了的位置/深度优先）
+const CHAT_ENTRY_POSITIONS = [
+    ['depth_system', '@D · 系统'],
+    ['depth_user', '@D · 用户'],
+    ['depth_assistant', '@D · AI'],
+    ['before_character_definition', '角色定义前'],
+    ['after_character_definition', '角色定义后'],
+    ['before_example_messages', '示例消息前'],
+    ['after_example_messages', '示例消息后'],
+    ['before_author_note', '作者注释前'],
+    ['after_author_note', '作者注释后'],
+];
+
+function chatPosToObj(key, depth, order) {
+    const m = /^depth_(system|user|assistant)$/.exec(key);
+    if (m) return { type: 'at_depth', role: m[1], depth: Number.isFinite(depth) ? depth : 998, order };
+    return { type: key, order };
+}
+
+function buildChatEntry(it, order) {
+    const cfg = getSettings();
+    let pos = cfg.chatEntryPos;
+    let depth = Number(cfg.chatEntryDepth);
+    if (!cfg.chatEntryFixed) {
+        if (CHAT_ENTRY_POSITIONS.some(([k]) => k === it.pos)) pos = it.pos;
+        if (Number.isFinite(it.depth)) depth = it.depth;
+    }
+    const entry = defaultEntry(it.title, it.content, order);
+    entry.position = chatPosToObj(pos, depth, order);
+    entry.strategy = { type: it.type === 'green' ? 'selective' : 'constant', keys: it.type === 'green' ? it.keys : [] };
+    entry.recursion = { prevent_incoming: !!cfg.chatEntryNoRecurse };
+    return entry;
 }
 
 // 写入世界书：复制模板条目，只替换标题、内容、顺序；返回写入用的顺序值
@@ -2398,11 +2447,13 @@ function sanitizePresetChat(raw) {
     for (const k of PRESET_CHAT_KEYS) {
         if (k === 'chatApi') {
             if (raw.chatApi && typeof raw.chatApi === 'object') o.chatApi = sanitizeApiCfg(raw.chatApi);
+        } else if (k === 'chatApiSub') {
+            if (raw.chatApiSub && typeof raw.chatApiSub === 'object') o.chatApiSub = sanitizeApiCfg(raw.chatApiSub);
         } else if (k === 'chatSum') {
             if (raw.chatSum && typeof raw.chatSum === 'object') {
                 const t = { ...CHAT_SUM_DEFAULTS };
                 for (const key of Object.keys(CHAT_SUM_DEFAULTS)) if (typedOk(raw.chatSum[key], CHAT_SUM_DEFAULTS[key])) t[key] = raw.chatSum[key];
-                if (!['same', 'current', 'profile', 'manual'].includes(t.mode)) t.mode = 'same';
+                if (!['same', 'sub', 'current', 'profile', 'manual'].includes(t.mode)) t.mode = 'same';
                 o.chatSum = t;
             }
         } else if (typedOk(raw[k], DEFAULTS[k])) o[k] = raw[k];
@@ -2417,6 +2468,7 @@ function scrubPresetForExport(rest) {
     if (o.l1) o.l1.apiKey = '';
     if (o.chat) {
         if (o.chat.chatApi) o.chat.chatApi.key = '';
+        if (o.chat.chatApiSub) o.chat.chatApiSub.key = '';
         if (o.chat.chatSum) o.chat.chatSum.key = '';
     }
     return o;
@@ -2556,12 +2608,12 @@ function apiCfgRuntime(u, where) {
     return getSettings();
 }
 
-function apiPanelHtml(px, label, sameAsChat = false) {
+function apiPanelHtml(px, label, sameAsChat = false, beforeMaxHtml = '') {
     return `
               <label class="shelper-field">
                 <span>${label}</span>
                 <select id="${px}_mode" class="text_pole">
-                  ${sameAsChat ? '<option value="same">和聊天相同（聊天窗口上面选的 API）</option>' : '<option value="follow">跟随一级总结的 API</option>'}
+                  ${sameAsChat === true ? '<option value="same">和聊天相同（当前聊天用的助手 API）</option><option value="sub">使用副助手 API</option>' : sameAsChat ? `<option value="same">${sameAsChat}</option>` : '<option value="follow">跟随一级总结的 API</option>'}
                   <option value="current">当前连接</option>
                   <option value="profile">连接配置</option>
                   <option value="manual">手动填写</option>
@@ -2609,6 +2661,7 @@ function apiPanelHtml(px, label, sameAsChat = false) {
                   <div id="${px}_fetch" class="menu_button">拉取模型列表</div>
                 </div>
               </div>
+${beforeMaxHtml}
               <label class="shelper-field" id="${px}_maxbox" style="display:none">
                 <span>最大输出 token</span>
                 <input type="number" id="${px}_max" class="text_pole" min="256" step="256">
@@ -2633,7 +2686,7 @@ function syncApiPanel(px, c) {
     q('max').val(c.maxTokens);
     q('profilebox').toggle(c.mode === 'profile');
     q('manualbox').toggle(c.mode === 'manual');
-    q('maxbox').toggle(c.mode !== 'follow' && c.mode !== 'same');
+    q('maxbox').toggle(c.mode !== 'follow' && c.mode !== 'same' && c.mode !== 'sub');
 }
 
 // getCfg 每次返回“当前要编辑的那份配置对象”（可能因切换预设而变），没有则忽略
@@ -3080,13 +3133,41 @@ ${apiPanelHtml('l2api', '生成总结用的 API（保存在预设里）')}
               <div class="shelper-row">
                 <div id="shelper_chat_open" class="menu_button">打开聊天窗口</div>
               </div>
-${apiPanelHtml('chatapi', '聊天用的 API')}
+${apiPanelHtml('chatapi', '主助手 · 模型', false, `
+              <label class="checkbox_label">
+                <input type="checkbox" id="shelper_entry_fixed">
+                <span>聊天窗口建条目时，位置、深度、顺序、不可递归按下面的设置（关闭则模型可在提议里自己写位置与深度）</span>
+              </label>
               <label class="shelper-field">
-                <span>聊天系统提示词</span>
+                <span>条目位置</span>
+                <select id="shelper_entry_pos" class="text_pole"></select>
+              </label>
+              <label class="shelper-field" id="shelper_entry_depthbox">
+                <span>深度（@D 位置用）</span>
+                <input type="number" id="shelper_entry_depth" class="text_pole" step="1">
+              </label>
+              <label class="shelper-field">
+                <span>下一条总结条目的顺序值（和一级总结共用同一个，每写入一条自动 +1）</span>
+                <input type="number" id="shelper_entry_order" class="text_pole" step="1">
+              </label>
+              <label class="checkbox_label">
+                <input type="checkbox" id="shelper_entry_norec">
+                <span>不可递归</span>
+              </label>`)}
+${apiPanelHtml('chatapisub', '副助手 · 模型', '跟随主助手的 API')}
+              <label class="shelper-field">
+                <span>主助手系统提示词</span>
                 <textarea id="shelper_chat_prompt" class="text_pole shelper-prompt" rows="6"></textarea>
               </label>
               <div class="shelper-row">
                 <div id="shelper_chat_prompt_reset" class="menu_button">恢复默认提示词</div>
+              </div>
+              <label class="shelper-field">
+                <span>副助手系统提示词</span>
+                <textarea id="shelper_chat_prompt_sub" class="text_pole shelper-prompt" rows="4"></textarea>
+              </label>
+              <div class="shelper-row">
+                <div id="shelper_chat_prompt_sub_reset" class="menu_button">恢复默认副助手提示词</div>
               </div>
               <label class="shelper-field">
                 <span>世界书修改提议的格式说明（接在系统提示词后面一起发给模型）</span>
@@ -3094,6 +3175,17 @@ ${apiPanelHtml('chatapi', '聊天用的 API')}
               </label>
               <div class="shelper-row">
                 <div id="shelper_chat_proposal_reset" class="menu_button">恢复默认格式说明</div>
+              </div>
+              <label class="checkbox_label">
+                <input type="checkbox" id="shelper_chat_memo_on">
+                <span>启用备忘录（模型可读写备忘录；在聊天窗口顶部的「备忘录」里管理。关闭后不再发给模型）</span>
+              </label>
+              <label class="shelper-field">
+                <span>备忘录的用法说明（接在系统提示词后面一起发给模型）</span>
+                <textarea id="shelper_chat_memo_prompt" class="text_pole shelper-prompt" rows="6"></textarea>
+              </label>
+              <div class="shelper-row">
+                <div id="shelper_chat_memo_reset" class="menu_button">恢复默认用法说明</div>
               </div>
               <label class="shelper-field">
                 <span>上下文上限（token；0 = 不限制。统计系统提示词、摘要、世界书和未压缩的聊天）</span>
@@ -3255,6 +3347,7 @@ ${apiPanelHtml('shelper_sum', '摘要用的 API', true)}
         const v = parseInt($(this).val(), 10);
         if (Number.isFinite(v)) {
             s.nextOrder = v;
+            $('#shelper_entry_order').val(v);
             saveSettings();
         }
     });
@@ -3271,6 +3364,7 @@ ${apiPanelHtml('shelper_sum', '摘要用的 API', true)}
     });
     $('#shelper_reload').on('click', async () => {
         syncApiPanel('chatapi', getChatApi());
+        syncApiPanel('chatapisub', getChatApiSub());
         loadProfiles();
         syncApiBox();
         loadBooks();
@@ -3291,7 +3385,9 @@ ${apiPanelHtml('shelper_sum', '摘要用的 API', true)}
     bindL2Panel();
     renderL2();
     bindApiPanel('chatapi', getChatApi);
+    bindApiPanel('chatapisub', getChatApiSub);
     syncApiPanel('chatapi', getChatApi());
+    syncApiPanel('chatapisub', getChatApiSub());
     $('#shelper_chat_prompt').val(s.chatSystemPrompt).on('input', function () {
         s.chatSystemPrompt = String($(this).val());
         saveSettings();
@@ -3303,8 +3399,35 @@ ${apiPanelHtml('shelper_sum', '摘要用的 API', true)}
         saveSettings();
         scheduleChatTokens();
     });
+    $('#shelper_chat_prompt_sub').val(s.chatSystemPromptSub).on('input', function () {
+        s.chatSystemPromptSub = String($(this).val());
+        saveSettings();
+        scheduleChatTokens();
+    });
+    $('#shelper_chat_prompt_sub_reset').on('click', () => {
+        s.chatSystemPromptSub = DEFAULT_CHAT_SUB_PROMPT;
+        $('#shelper_chat_prompt_sub').val(DEFAULT_CHAT_SUB_PROMPT);
+        saveSettings();
+        scheduleChatTokens();
+    });
     $('#shelper_chat_proposal').val(s.chatProposalPrompt).on('input', function () {
         s.chatProposalPrompt = String($(this).val());
+        saveSettings();
+        scheduleChatTokens();
+    });
+    $('#shelper_chat_memo_on').prop('checked', s.chatMemoOn).on('change', function () {
+        s.chatMemoOn = $(this).prop('checked');
+        saveSettings();
+        scheduleChatTokens();
+    });
+    $('#shelper_chat_memo_prompt').val(s.chatMemoPrompt).on('input', function () {
+        s.chatMemoPrompt = String($(this).val());
+        saveSettings();
+        scheduleChatTokens();
+    });
+    $('#shelper_chat_memo_reset').on('click', () => {
+        s.chatMemoPrompt = DEFAULT_CHAT_MEMO_PROMPT;
+        $('#shelper_chat_memo_prompt').val(DEFAULT_CHAT_MEMO_PROMPT);
         saveSettings();
         scheduleChatTokens();
     });
@@ -3335,6 +3458,39 @@ ${apiPanelHtml('shelper_sum', '摘要用的 API', true)}
         s.chatKeepLast = n;
         saveSettings();
     });
+    const syncEntryDepthBox = () => $('#shelper_entry_depthbox').toggle(String(s.chatEntryPos).startsWith('depth_'));
+    $('#shelper_entry_pos')
+        .html(CHAT_ENTRY_POSITIONS.map(([v, l]) => `<option value="${v}">${l}</option>`).join(''))
+        .val(s.chatEntryPos)
+        .on('change', function () {
+            s.chatEntryPos = String($(this).val());
+            syncEntryDepthBox();
+            saveSettings();
+        });
+    syncEntryDepthBox();
+    $('#shelper_entry_fixed').prop('checked', s.chatEntryFixed).on('change', function () {
+        s.chatEntryFixed = $(this).prop('checked');
+        saveSettings();
+    });
+    $('#shelper_entry_norec').prop('checked', s.chatEntryNoRecurse).on('change', function () {
+        s.chatEntryNoRecurse = $(this).prop('checked');
+        saveSettings();
+    });
+    $('#shelper_entry_depth').val(s.chatEntryDepth).on('input', function () {
+        const v = parseInt($(this).val(), 10);
+        if (Number.isFinite(v)) {
+            s.chatEntryDepth = v;
+            saveSettings();
+        }
+    });
+    $('#shelper_entry_order').val(s.nextOrder).on('input', function () {
+        const v = parseInt($(this).val(), 10);
+        if (Number.isFinite(v)) {
+            s.nextOrder = v;
+            $('#shelper_order').val(v);
+            saveSettings();
+        }
+    });
     $('#shelper_chat_sumprompt').val(s.chatSumPrompt).on('input', function () {
         s.chatSumPrompt = String($(this).val());
         saveSettings();
@@ -3364,13 +3520,23 @@ ${apiPanelHtml('shelper_sum', '摘要用的 API', true)}
         loadBooks();
         loadTemplates();
         $('#shelper_chat_prompt').val(s.chatSystemPrompt);
+        $('#shelper_chat_prompt_sub').val(s.chatSystemPromptSub);
+        $('#shelper_chat_memo_on').prop('checked', s.chatMemoOn);
+        $('#shelper_chat_memo_prompt').val(s.chatMemoPrompt);
         $('#shelper_chat_proposal').val(s.chatProposalPrompt);
         $('#shelper_chat_max').val(s.chatMaxTokens);
         $('#shelper_chat_auto').prop('checked', s.chatAutoCompress);
         $('#shelper_chat_keep').val(s.chatKeepLast);
         $('#shelper_chat_sumprompt').val(s.chatSumPrompt);
+        $('#shelper_entry_fixed').prop('checked', s.chatEntryFixed);
+        $('#shelper_entry_pos').val(s.chatEntryPos);
+        $('#shelper_entry_depthbox').toggle(String(s.chatEntryPos).startsWith('depth_'));
+        $('#shelper_entry_depth').val(s.chatEntryDepth);
+        $('#shelper_entry_order').val(s.nextOrder);
+        $('#shelper_entry_norec').prop('checked', s.chatEntryNoRecurse);
         syncApiPanel('shelper_sum', getChatSum());
         syncApiPanel('chatapi', getChatApi());
+        syncApiPanel('chatapisub', getChatApiSub());
         scheduleChatTokens();
         refreshStatus();
     };
@@ -3395,15 +3561,79 @@ const CHAT_STORE = 'chats';
 const chatMem = new Map(); // 聊天 id → 聊天
 const chatBookCache = new Map(); // 书名 → 条目（打开窗口、点刷新、每次发送前会重读）
 const chatDrafts = new Map(); // 聊天 id → 输入框里还没发的文字
+const chatPending = new Map(); // 聊天 id → 已选好、还没发的附件 [{ name, text }]
+const CHAT_ATT_MAX_CHARS = 1000000; // 单个附件的字数上限
+
+// 一条消息发给模型时的完整文字：正文 + 附件内容
+const chatMsgText = (m) => (m.attachments?.length ? [m.content, ...m.attachments.map((a) => `【附件：${a.name}】\n${a.text}`)].join('\n\n') : m.content);
 let chatDbP = null;
 let chatLoaded = false;
 let chatDbWarned = false;
 let chatCur = null; // 当前聊天
 let chatUi = null; // 窗口元素
-let chatBusy = false;
-let chatBusyLabel = '';
-let chatAbort = null;
-let chatGenId = '';
+// 每个聊天各自记着“正在生成”（v2.3.2：主助手、副助手可以同时跑）
+const chatRuns = new Map(); // 聊天 id -> { label, start, ac, id }
+const chatUnread = new Set(); // 在别处生成完、还没看过的聊天 id
+let chatTickTimer = null;
+
+const chatRunOf = (c = chatCur) => (c ? chatRuns.get(c.id) || null : null);
+const chatIsBusy = (c = chatCur) => !!chatRunOf(c);
+const chatAsstName = (c) => (c?.assistant === 'sub' ? '副助手' : '主助手');
+const chatHeadTitle = (c) => `${chatAsstName(c)} · ${chatTitle(c)}`;
+const chatBusyText = (run) => `${run?.label || '模型生成中…'}（${Math.max(0, Math.floor((Date.now() - (run?.start || Date.now())) / 1000))} 秒）`;
+
+// 每秒刷新当前聊天“生成中”气泡里的秒数和切换键上的状态；没有任务或窗口关了就自己停
+function chatBusyTick() {
+    if (chatTickTimer) return;
+    chatTickTimer = setInterval(() => {
+        if (!chatRuns.size || !chatUi) {
+            clearInterval(chatTickTimer);
+            chatTickTimer = null;
+            return;
+        }
+        const run = chatRunOf();
+        const el = chatUi.msgs.querySelector('.shelper-msg.busy');
+        if (el && run) el.textContent = chatBusyText(run);
+        updateAsstBtn();
+    }, 1000);
+}
+
+// 只有这个聊天正在显示时才重画；否则只更新切换键
+function refreshChatView(c, scroll = 'keep') {
+    if (chatUi && chatCur === c) renderChat(scroll);
+    else updateAsstBtn();
+}
+
+// 一次生成/整理结束：正在看就刷新，不在看就提示并给切换键打上标记
+function chatDone(c, ok = true) {
+    if (chatUi && chatCur === c) {
+        renderChat('bottom');
+        scheduleChatTokens();
+        return;
+    }
+    if (ok) {
+        chatUnread.add(c.id);
+        toastr.info(`${chatAsstName(c)}已完成：${chatTitle(c)}`, '总结助手');
+    }
+    updateAsstBtn();
+}
+
+// 切换键上显示“另一边”的状态：⏳ 生成中，● 有没看过的新结果
+function updateAsstBtn() {
+    if (!chatUi?.asst || !chatCur) return;
+    const other = chatCur.assistant === 'sub' ? 'main' : 'sub';
+    const isOther = (id) => ((chatMem.get(id)?.assistant === 'sub') ? 'sub' : 'main') === other;
+    const running = [...chatRuns.keys()].some(isOther);
+    const unread = [...chatUnread].some(isOther);
+    chatUi.asst.textContent = `切到${other === 'sub' ? '副' : '主'}助手${running ? ' ⏳' : unread ? ' ●' : ''}`;
+}
+
+// 在主助手与副助手之间切换：各自接着自己最近的聊天（还没有就新开一个，沿用当前的世界书选择）
+async function chatToggleAsst() {
+    if (!chatUi || !chatCur) return;
+    const to = chatCur.assistant === 'sub' ? 'main' : 'sub';
+    await chatSwitchTo(chatPickInitial(to, chatCur));
+}
 let chatTokTimer = null;
 let chatTokSeq = 0;
 
@@ -3489,8 +3719,8 @@ async function chatSave(c, { touch = true } = {}) {
     chatMem.set(c.id, c);
     const cfg = getSettings();
     if (!cfg.chatLast || typeof cfg.chatLast !== 'object') cfg.chatLast = {};
-    if (cfg.chatLast[c.presetId || '_'] !== c.id) {
-        cfg.chatLast[c.presetId || '_'] = c.id;
+    if (cfg.chatLast[chatLastKey(c)] !== c.id) {
+        cfg.chatLast[chatLastKey(c)] = c.id;
         saveSettings();
     }
     try {
@@ -3514,6 +3744,7 @@ async function chatRemove(id) {
 /* ---- 聊天对象 ---- */
 
 const chatPresetKey = () => getActivePreset()?.id || '';
+const chatLastKey = (c) => `${c.presetId || '_'}${c.assistant === 'sub' ? '#sub' : ''}`;
 
 function chatDefaultBooks() {
     const p = getActivePreset();
@@ -3522,23 +3753,22 @@ function chatDefaultBooks() {
     return books;
 }
 
-function chatNew(prev) {
+function chatNew(prev, asst) {
     const books = prev?.books ? JSON.parse(JSON.stringify(prev.books)) : chatDefaultBooks();
     const now = Date.now();
-    return { id: newPresetId(), presetId: chatPresetKey(), title: '', createdAt: now, updatedAt: now, messages: [], books, summary: '' };
+    return { id: newPresetId(), presetId: chatPresetKey(), assistant: asst || prev?.assistant || 'main', title: '', createdAt: now, updatedAt: now, messages: [], books, summary: '' };
 }
 
-function chatLatestOf(presetId) {
-    return [...chatMem.values()].filter((c) => c.presetId === presetId).sort((a, b) => b.updatedAt - a.updatedAt)[0] || null;
+function chatLatestOf(presetId, asst = 'main') {
+    return [...chatMem.values()].filter((c) => c.presetId === presetId && (c.assistant === 'sub') === (asst === 'sub')).sort((a, b) => b.updatedAt - a.updatedAt)[0] || null;
 }
 
-function chatPickInitial() {
+function chatPickInitial(asst = 'main', prev = null) {
     const key = chatPresetKey();
-    const last = getSettings().chatLast?.[key || '_'];
+    const last = getSettings().chatLast?.[`${key || '_'}${asst === 'sub' ? '#sub' : ''}`];
     const c = chatMem.get(last);
-    if (c && c.presetId === key) return c;
-    const latest = chatLatestOf(key);
-    return latest || chatNew(null);
+    if (c && c.presetId === key && (c.assistant === 'sub') === (asst === 'sub')) return c;
+    return chatLatestOf(key, asst) || chatNew(prev, asst);
 }
 
 function chatTitle(c) {
@@ -3657,69 +3887,137 @@ async function callMessages(messages, generationId, signal, cfg = getSettings())
 
 /* ---- 发送、停止、重新生成 ---- */
 
-async function chatGenerate() {
-    if (chatBusy || !chatCur) return;
-    const c = chatCur;
-    chatBusy = true;
-    const id = `shelper_chat_${Date.now()}`;
-    chatGenId = id;
-    const ac = new AbortController();
-    chatAbort = ac;
-    renderChat('bottom');
+async function chatGenerate(c = chatCur) {
+    if (!c || chatIsBusy(c)) return;
+    const run = { label: '', start: Date.now(), ac: new AbortController(), id: `shelper_chat_${Date.now()}_${c.id}` };
+    chatRuns.set(c.id, run);
+    refreshChatView(c, 'bottom');
+    chatBusyTick();
+    let ok = false;
     try {
-        if (!(await chatEnsureRoom(c, ac, id))) return;
-        const block = await buildBooksBlock(c, { fresh: true });
-        const sys = chatSysText(block, c);
-        const messages = [...(sys ? [{ role: 'system', content: sys }] : []), ...chatActiveMsgs(c).map((m) => ({ role: m.role, content: m.content }))];
-        const out = String((await callMessages(messages, id, ac.signal, chatCfg())) ?? '').trim();
-        if (ac.signal.aborted) return;
-        if (!out) throw new Error('模型返回了空内容');
-        c.messages.push({ id: newPresetId(), role: 'assistant', content: out, time: Date.now() });
-        await chatSave(c);
+        for (let round = 0; round < 4; round++) {
+            if (!(await chatEnsureRoom(c, run.ac, run.id))) return;
+            const block = await buildBooksBlock(c, { fresh: true });
+            const sys = chatSysText(block, c);
+            const messages = [...(sys ? [{ role: 'system', content: sys }] : []), ...chatActiveMsgs(c).map((m) => ({ role: m.role, content: chatMsgText(m) }))];
+            const out = String((await callMessages(messages, run.id, run.ac.signal, chatCfg(c))) ?? '').trim();
+            if (run.ac.signal.aborted) return;
+            if (!out) throw new Error('模型返回了空内容');
+            const am = { id: newPresetId(), role: 'assistant', content: out, time: Date.now() };
+            c.messages.push(am);
+            const memo = chatApplyMemo(c, out);
+            if (memo.notes.length) am.memoNotes = memo.notes;
+            await chatSave(c);
+            if (!memo.reads.length) break;
+            if (round === 3) {
+                toastr.info('这次连续读取备忘录已达 3 轮，先停在这里', '总结助手');
+                break;
+            }
+            const names = memo.reads.map((r) => `「${r.name}」`).join('、');
+            const text = memo.reads.map((r) => (r.missing ? `【备忘录「${r.name}」不存在】` : `【备忘录「${r.name}」】\n${r.text}`)).join('\n\n');
+            c.messages.push({ id: newPresetId(), role: 'user', content: text, auto: true, autoLabel: `📒 已读取备忘录：${names}`, time: Date.now() });
+            run.label = '读完备忘录，继续生成…';
+            run.start = Date.now();
+            await chatSave(c);
+            refreshChatView(c, 'bottom');
+        }
+        ok = true;
     } catch (err) {
-        if (!ac.signal.aborted) {
+        if (!run.ac.signal.aborted) {
             console.error('[总结助手] 聊天生成失败', err);
             toastr.error(`生成失败：${err?.message || err}`, '总结助手');
         }
     } finally {
-        chatBusy = false;
-        chatAbort = null;
-        chatBusyLabel = '';
-        renderChat('bottom');
-        scheduleChatTokens();
+        chatRuns.delete(c.id);
+        chatDone(c, ok);
     }
 }
 
-function chatStop() {
-    if (!chatAbort) return;
-    chatAbort.abort();
+function chatStop(c = chatCur) {
+    const run = chatRunOf(c);
+    if (!run) return;
+    run.ac.abort();
     try {
-        getTH()?.stopGenerationById?.(chatGenId);
+        getTH()?.stopGenerationById?.(run.id);
     } catch (err) {
         console.warn('[总结助手] 停止生成失败', err);
     }
 }
 
+// 读入选中的 txt / json 文件，放进当前聊天的待发附件
+async function chatAddFiles(files) {
+    if (!chatCur) return;
+    const list = chatPending.get(chatCur.id) || [];
+    for (const f of files) {
+        try {
+            const text = await f.text();
+            if (!text.trim()) {
+                toastr.warning(`「${f.name}」是空的，已略过`, '总结助手');
+                continue;
+            }
+            if (text.length > CHAT_ATT_MAX_CHARS) {
+                toastr.warning(`「${f.name}」有 ${text.length} 字，超过 ${CHAT_ATT_MAX_CHARS} 字的上限，已略过`, '总结助手');
+                continue;
+            }
+            if (/\.json$/i.test(f.name)) {
+                try {
+                    JSON.parse(text);
+                } catch {
+                    toastr.warning(`「${f.name}」不是合法的 JSON，按文本照样附上`, '总结助手');
+                }
+            }
+            list.push({ name: f.name, text });
+        } catch (err) {
+            console.error('[总结助手] 读取附件失败', err);
+            toastr.error(`读取「${f.name}」失败`, '总结助手');
+        }
+    }
+    chatPending.set(chatCur.id, list);
+    renderPending();
+}
+
+// 输入框上方：待发附件，每个可以点 ✕ 去掉
+function renderPending() {
+    if (!chatUi?.pending || !chatCur) return;
+    const box = chatUi.pending;
+    box.replaceChildren();
+    const list = chatPending.get(chatCur.id) || [];
+    list.forEach((a, i) => {
+        const chip = cEl('span', 'shelper-chat-chip');
+        chip.append(cEl('span', null, `📎 ${a.name}（${a.text.length} 字）`), cBtn('✕', () => {
+            list.splice(i, 1);
+            renderPending();
+        }));
+        box.appendChild(chip);
+    });
+    box.style.display = list.length ? '' : 'none';
+}
+
 async function chatSend() {
     if (!chatUi || !chatCur) return;
-    if (chatBusy) return chatStop();
+    if (chatIsBusy()) return chatStop();
     const text = chatUi.input.value.trim();
-    if (!text) return;
+    const atts = chatPending.get(chatCur.id) || [];
+    if (!text && !atts.length) return;
     const c = chatCur;
-    c.messages.push({ id: newPresetId(), role: 'user', content: text, time: Date.now() });
+    const msg = { id: newPresetId(), role: 'user', content: text || '（见附件）', time: Date.now() };
+    if (atts.length) msg.attachments = atts.map((a) => ({ name: a.name, text: a.text }));
+    c.messages.push(msg);
+    chatPending.delete(c.id);
+    renderPending();
     chatUi.input.value = '';
     chatDrafts.delete(c.id);
     await chatSave(c);
-    chatGenerate();
+    chatGenerate(c);
 }
 
 async function chatRegenerate() {
-    if (chatBusy || !chatCur) return;
+    if (!chatCur || chatIsBusy()) return;
     const c = chatCur;
     if (c.messages.at(-1)?.role === 'assistant') c.messages.pop();
     if (!c.messages.length) return renderChat();
     await chatSave(c);
-    chatGenerate();
+    chatGenerate(c);
 }
 
 /* ---- 消息操作 ---- */
@@ -3755,7 +4053,7 @@ async function copyText(text) {
 const chatBusyHint = () => toastr.info('正在生成，先停止或等它完成', '总结助手');
 
 async function chatEditMsg(m) {
-    if (chatBusy) return chatBusyHint();
+    if (chatIsBusy()) return chatBusyHint();
     const r = await openModal({
         heading: m.role === 'user' ? '编辑你的消息' : '编辑模型的回复',
         fields: [{ key: 'text', label: '内容', type: 'textarea', value: m.content, rows: 14, grow: true }],
@@ -3775,7 +4073,7 @@ async function chatEditMsg(m) {
 }
 
 async function chatDeleteMsg(m) {
-    if (chatBusy) return chatBusyHint();
+    if (chatIsBusy()) return chatBusyHint();
     const r = await openModal({
         heading: '删除这条消息？',
         buttons: [
@@ -3794,7 +4092,9 @@ async function chatDeleteMsg(m) {
 function makeChatBubble(m, index) {
     const last = index === chatCur.messages.length - 1;
     const wrap = cEl('div', `shelper-msg ${m.role}${m.inSummary ? ' in-summary' : ''}`);
-    wrap.append(cEl('div', 'shelper-msg-role', (m.role === 'user' ? '你' : '模型') + (m.inSummary ? '（已压缩进摘要，不再发给模型）' : '')), cEl('div', 'shelper-msg-text', m.content));
+    wrap.append(cEl('div', 'shelper-msg-role', (m.auto ? '备忘录' : m.role === 'user' ? '你' : '模型') + (m.inSummary ? '（已压缩进摘要，不再发给模型）' : '')), cEl('div', 'shelper-msg-text', m.auto ? m.autoLabel || '📒 备忘录内容' : m.content));
+    if (m.memoNotes?.length) wrap.appendChild(cEl('div', 'shelper-msg-att', `📒 ${m.memoNotes.join('；')}`));
+    if (m.attachments?.length) wrap.appendChild(cEl('div', 'shelper-msg-att', m.attachments.map((a) => `📎 ${a.name}（${a.text.length} 字）`).join('\n')));
     if (m.role === 'assistant') {
         const pb = makeProposalBar(m);
         if (pb) wrap.appendChild(pb);
@@ -3809,7 +4109,7 @@ function makeChatBubble(m, index) {
         cBtn('编辑', () => chatEditMsg(m)),
         cBtn('删除', () => chatDeleteMsg(m)),
     );
-    if (last && !chatBusy) acts.append(cBtn(m.role === 'assistant' ? '重新生成' : '重新发送', () => chatRegenerate()));
+    if (last && !chatIsBusy()) acts.append(cBtn(m.role === 'assistant' ? '重新生成' : '重新发送', () => chatRegenerate()));
     wrap.appendChild(acts);
     return wrap;
 }
@@ -3819,16 +4119,22 @@ function renderChat(scroll = 'keep') {
     const box = chatUi.msgs;
     const top = box.scrollTop;
     box.replaceChildren();
-    chatUi.title.textContent = chatTitle(chatCur);
-    if (!chatCur.messages.length && !chatCur.summary && !chatBusy) {
+    chatUi.title.textContent = chatHeadTitle(chatCur);
+    if (!chatCur.messages.length && !chatCur.summary && !chatIsBusy()) {
         box.appendChild(cEl('div', 'shelper-chat-empty', '先在上方点开「世界书」，选好要让模型读的书；再把整理好的资料或想法发给模型。'));
     }
     if (chatCur.summary) box.appendChild(makeSummaryCard(chatCur));
     chatCur.messages.forEach((m, i) => box.appendChild(makeChatBubble(m, i)));
-    if (chatBusy) box.appendChild(cEl('div', 'shelper-msg assistant busy', chatBusyLabel || '模型生成中…'));
+    const run = chatRunOf(chatCur);
+    if (run) {
+        box.appendChild(cEl('div', 'shelper-msg assistant busy', chatBusyText(run)));
+        chatBusyTick();
+    }
     box.scrollTop = scroll === 'bottom' ? box.scrollHeight : top;
-    chatUi.send.textContent = chatBusy ? '停止' : '发送';
-    chatUi.send.classList.toggle('stop', chatBusy);
+    chatUi.send.textContent = run ? '停止' : '发送';
+    chatUi.send.classList.toggle('stop', !!run);
+    updateAsstBtn();
+    renderPending();
 }
 
 /* ---- 世界书开关 ---- */
@@ -3982,11 +4288,12 @@ async function chatSwitchTo(c) {
     if (!chatUi) return;
     if (chatCur) chatDrafts.set(chatCur.id, chatUi.input.value);
     chatCur = c;
+    chatUnread.delete(c.id);
     chatUi.input.value = chatDrafts.get(c.id) || '';
     if (c.messages.length || c.summary) {
         const cfg = getSettings();
         if (!cfg.chatLast || typeof cfg.chatLast !== 'object') cfg.chatLast = {};
-        cfg.chatLast[c.presetId || '_'] = c.id;
+        cfg.chatLast[chatLastKey(c)] = c.id;
         saveSettings();
     }
     renderChat('bottom');
@@ -3995,8 +4302,176 @@ async function chatSwitchTo(c) {
     scheduleChatTokens();
 }
 
+// 编辑 / 新建一份备忘录。返回 true 表示有改动
+async function editMemo(f) {
+    const isNew = !f;
+    const cur = f || { name: '', summary: '', content: '', resident: false, shared: true };
+    const r = await openModal({
+        heading: isNew ? '新建备忘录' : '编辑备忘录',
+        fields: [
+            { key: 'name', label: '名称', type: 'input', value: cur.name },
+            { key: 'summary', label: '一句话说明（按需备忘录在目录里显示这句）', type: 'input', value: cur.summary || '' },
+            { key: 'content', label: '内容', type: 'textarea', value: cur.content, rows: 12, grow: true },
+            { key: 'resident', label: '常驻（每次都发给模型；不勾 = 按需，只列目录）', type: 'checkbox', value: !!cur.resident },
+            { key: 'shared', label: '标为共用（分开模式下两个助手都能看到）', type: 'checkbox', value: !!cur.shared },
+        ],
+        buttons: [
+            { id: 'ok', label: '保存', primary: true },
+            { id: 'cancel', label: '取消' },
+        ],
+        escapeId: 'cancel',
+    });
+    if (r.id !== 'ok') return false;
+    const name = r.values.name.trim().slice(0, MEMO_NAME_MAX);
+    const content = r.values.content;
+    if (!name) {
+        toastr.warning('名称不能为空', '总结助手');
+        return false;
+    }
+    if (!content.trim()) {
+        toastr.warning('内容不能为空', '总结助手');
+        return false;
+    }
+    if (content.length > MEMO_TEXT_MAX) {
+        toastr.warning(`内容超过 ${MEMO_TEXT_MAX} 字`, '总结助手');
+        return false;
+    }
+    const all = getMemos();
+    if (all.some((x) => x !== f && x.name.toLowerCase() === name.toLowerCase())) {
+        toastr.warning('已经有同名的备忘录', '总结助手');
+        return false;
+    }
+    if (isNew && all.length >= MEMO_COUNT_MAX) {
+        toastr.warning(`备忘录已满（${MEMO_COUNT_MAX} 个）`, '总结助手');
+        return false;
+    }
+    const now = Date.now();
+    const target = f || { id: newPresetId(), source: 'user', prev: '' };
+    if (f && f.content !== content) target.prev = f.content;
+    Object.assign(target, { name, summary: r.values.summary.trim().slice(0, 120), content, resident: !!r.values.resident, shared: !!r.values.shared, updatedAt: now, updatedBy: 'user' });
+    if (isNew) all.push(target);
+    saveSettings();
+    return true;
+}
+
+function openMemoManager() {
+    const s = getSettings();
+    const overlay = cEl('div', 'shelper-overlay');
+    shieldOverlay(overlay);
+    const box = cEl('div', 'shelper-modal');
+    box.appendChild(cEl('div', 'shelper-modal-title', '备忘录'));
+    const body = cEl('div', 'shelper-modal-body');
+
+    const sharedRow = cEl('label', 'shelper-modal-field shelper-modal-check');
+    const sharedCb = cEl('input');
+    sharedCb.type = 'checkbox';
+    sharedCb.checked = s.memoShared !== false;
+    sharedRow.append(sharedCb, cEl('span', null, '两个助手共用全部备忘录（关闭后：各自只看自己写的，加上你标了「共用」的）'));
+
+    const notesField = cEl('div', 'shelper-modal-field');
+    notesField.appendChild(cEl('div', 'shelper-modal-label', '我的便签（两个助手每次都能看到，只有你能改，模型不会改）'));
+    const notesTa = cEl('textarea', 'text_pole');
+    notesTa.rows = 5;
+    notesTa.value = s.memoNotes || '';
+    notesField.appendChild(notesTa);
+
+    const warn = cEl('div', 'shelper-sel-meta');
+    const list = cEl('div', 'shelper-chat-hist');
+
+    const residentChars = (asst) => String(s.memoNotes || '').trim().length + memosFor(asst).filter((f) => f.resident).reduce((n, f) => n + f.content.length, 0);
+    const renderWarn = () => {
+        const m = residentChars('main');
+        const b = residentChars('sub');
+        const over = m > MEMO_RESIDENT_WARN || b > MEMO_RESIDENT_WARN;
+        warn.textContent = `每次都会发给模型的内容（便签 + 常驻）：主助手约 ${m} 字，副助手约 ${b} 字${over ? `。超过 ${MEMO_RESIDENT_WARN} 字了，会占掉每次的上下文，建议把一部分改成「按需」` : ''}`;
+        warn.classList.toggle('shelper-memo-warn', over);
+    };
+    const render = () => {
+        list.replaceChildren();
+        const files = [...getMemos()].sort((a, b) => b.updatedAt - a.updatedAt);
+        if (!files.length) list.appendChild(cEl('div', 'shelper-sel-meta', '（还没有备忘录。可以点下面的「新建」自己写，也可以让模型来建）'));
+        for (const f of files) {
+            const item = cEl('div', 'shelper-card');
+            item.appendChild(cEl('div', 'shelper-sel-title', f.name));
+            item.appendChild(cEl('div', 'shelper-sel-meta', `${f.resident ? '常驻' : '按需'} · ${memoSrcName(f.source)}写入 · ${f.shared ? '已标共用' : '未标共用'} · ${f.content.length} 字 · ${fmtTime(f.updatedAt)}`));
+            if (f.summary) item.appendChild(cEl('div', 'shelper-sel-meta', f.summary));
+            item.appendChild(cEl('div', 'shelper-sel-meta', f.content.replace(/\s+/g, ' ').slice(0, 80)));
+            const acts = cEl('div', 'shelper-msg-acts');
+            acts.append(cBtn('编辑', async () => {
+                if (await editMemo(f)) {
+                    render();
+                    scheduleChatTokens();
+                }
+            }));
+            if (f.prev) {
+                acts.append(cBtn('恢复上一版', async () => {
+                    const r = await openModal({
+                        heading: '恢复上一版？',
+                        message: `「${f.name}」会换回改动前的内容（当前内容会变成“上一版”，可以再换回来）。`,
+                        buttons: [{ id: 'ok', label: '恢复', primary: true }, { id: 'cancel', label: '取消' }],
+                        escapeId: 'cancel',
+                    });
+                    if (r.id !== 'ok') return;
+                    [f.content, f.prev] = [f.prev, f.content];
+                    f.updatedAt = Date.now();
+                    saveSettings();
+                    render();
+                    scheduleChatTokens();
+                }));
+            }
+            acts.append(cBtn('删除', async () => {
+                const r = await openModal({
+                    heading: '删除这份备忘录？',
+                    message: `「${f.name}」删除后无法恢复。`,
+                    buttons: [{ id: 'del', label: '删除', primary: true }, { id: 'cancel', label: '取消' }],
+                    escapeId: 'cancel',
+                });
+                if (r.id !== 'del') return;
+                getMemos().splice(getMemos().indexOf(f), 1);
+                saveSettings();
+                render();
+                scheduleChatTokens();
+            }));
+            item.appendChild(acts);
+            list.appendChild(item);
+        }
+        renderWarn();
+    };
+
+    sharedCb.addEventListener('change', () => {
+        s.memoShared = sharedCb.checked;
+        saveSettings();
+        renderWarn();
+        scheduleChatTokens();
+    });
+    notesTa.addEventListener('input', () => {
+        s.memoNotes = notesTa.value;
+        saveSettings();
+        renderWarn();
+        scheduleChatTokens();
+    });
+
+    body.append(sharedRow, notesField, warn, list);
+    const bar = cEl('div', 'shelper-modal-buttons');
+    bar.append(
+        makeToolBtn('新建', async () => {
+            if (await editMemo(null)) {
+                render();
+                scheduleChatTokens();
+            }
+        }),
+        makeToolBtn('关闭', () => {
+            overlay.remove();
+            scheduleChatTokens();
+        }),
+    );
+    box.append(body, bar);
+    overlay.appendChild(box);
+    document.body.appendChild(overlay);
+    render();
+}
+
 async function openChatHistory() {
-    if (chatBusy) return chatBusyHint();
     await chatLoadAll();
     const overlay = cEl('div', 'shelper-overlay');
     shieldOverlay(overlay);
@@ -4019,7 +4494,7 @@ async function openChatHistory() {
         for (const c of items) {
             const item = cEl('div', 'shelper-card');
             item.appendChild(cEl('div', 'shelper-sel-title', chatTitle(c) + (c.id === chatCur?.id ? '（当前）' : '')));
-            item.appendChild(cEl('div', 'shelper-sel-meta', `${fmtTime(c.updatedAt)} · ${c.messages.length} 条消息 · ${presetName(c)}`));
+            item.appendChild(cEl('div', 'shelper-sel-meta', `${chatAsstName(c)} · ${fmtTime(c.updatedAt)} · ${c.messages.length} 条消息 · ${presetName(c)}`));
             const acts = cEl('div', 'shelper-msg-acts');
             acts.append(
                 cBtn('打开', async () => {
@@ -4039,11 +4514,12 @@ async function openChatHistory() {
                     if (r.id !== 'ok') return;
                     c.title = r.values.name.trim();
                     await chatSave(c, { touch: false });
-                    if (chatUi && chatCur === c) chatUi.title.textContent = chatTitle(c);
+                    if (chatUi && chatCur === c) chatUi.title.textContent = chatHeadTitle(c);
                     render();
                 }),
                 cBtn('导出', () => downloadText(`聊天-${chatTitle(c).replace(/[\\/:*?"<>|]/g, '_')}.json`, JSON.stringify(c, null, 2))),
                 cBtn('删除', async () => {
+                    if (chatIsBusy(c)) return chatBusyHint();
                     const r = await openModal({
                         heading: '删除这个聊天？',
                         message: `「${chatTitle(c)}」删除后无法恢复（可以先导出）。`,
@@ -4057,8 +4533,8 @@ async function openChatHistory() {
                     const wasCur = c.id === chatCur?.id;
                     await chatRemove(c.id);
                     const cfg = getSettings();
-                    if (cfg.chatLast?.[c.presetId || '_'] === c.id) {
-                        delete cfg.chatLast[c.presetId || '_'];
+                    if (cfg.chatLast?.[chatLastKey(c)] === c.id) {
+                        delete cfg.chatLast[chatLastKey(c)];
                         saveSettings();
                     }
                     if (wasCur) await chatSwitchTo(chatNew(c));
@@ -4092,7 +4568,7 @@ async function openChatWindow() {
     if (chatUi) return;
     try {
         await chatLoadAll();
-        if (!chatCur || (!chatBusy && chatCur.presetId !== chatPresetKey())) chatCur = chatPickInitial();
+        if (!chatCur || (!chatIsBusy(chatCur) && chatCur.presetId !== chatPresetKey())) chatCur = chatPickInitial(chatCur?.assistant === 'sub' ? 'sub' : 'main');
 
         const overlay = cEl('div', 'shelper-chat-overlay');
         shieldOverlay(overlay);
@@ -4100,7 +4576,7 @@ async function openChatWindow() {
 
         const head = cEl('div', 'shelper-chat-head');
         const title = cEl('div', 'shelper-chat-title');
-        head.append(title, cBtn('新建', chatNewChat), cBtn('历史', openChatHistory), cBtn('关闭', closeChatWindow));
+        head.append(title, cBtn('新建', chatNewChat), cBtn('历史', openChatHistory), cBtn('备忘录', openMemoManager), cBtn('关闭', closeChatWindow));
 
         const booksBar = cEl('div', 'shelper-chat-booksbar');
         const booksText = cEl('span');
@@ -4147,7 +4623,23 @@ async function openChatWindow() {
         input.rows = 3;
         input.placeholder = '输入内容，点「发送」（有键盘时 Ctrl+Enter 也可发送）';
         const send = cBtn('发送', chatSend, 'primary shelper-chat-send');
-        inputBox.append(input, send);
+        const asst = cBtn('切到副助手', chatToggleAsst, 'shelper-chat-asst');
+        const btns = cEl('div', 'shelper-chat-btns');
+        const fileInput = cEl('input');
+        fileInput.type = 'file';
+        fileInput.accept = '.txt,.json,text/plain,application/json';
+        fileInput.multiple = true;
+        fileInput.style.display = 'none';
+        fileInput.addEventListener('change', async () => {
+            const files = [...fileInput.files];
+            fileInput.value = '';
+            await chatAddFiles(files);
+        });
+        const attBtn = cBtn('附件', () => fileInput.click(), 'shelper-chat-asst');
+        const pending = cEl('div', 'shelper-chat-pending');
+        pending.style.display = 'none';
+        btns.append(asst, attBtn, send);
+        inputBox.append(pending, input, btns, fileInput);
         input.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();
@@ -4159,7 +4651,7 @@ async function openChatWindow() {
         win.append(head, booksBar, booksWrap, msgs, infoRow, inputBox);
         overlay.appendChild(win);
         document.body.appendChild(overlay);
-        chatUi = { overlay, title, booksText, books, filter, msgs, info, input, send };
+        chatUi = { overlay, title, booksText, books, filter, msgs, info, input, send, asst, pending };
         input.value = chatDrafts.get(chatCur.id) || '';
 
         renderChat('bottom');
@@ -4191,15 +4683,147 @@ async function openChatWindow() {
 
 /* ---------------- 聊天窗口：世界书修改提议（v2.0.0 第 2 步） ---------------- */
 
+const chatPosHint = () =>
+    getSettings().chatEntryFixed ? '' : `新建条目还可以带 position（可选值：${CHAT_ENTRY_POSITIONS.map(([k]) => k).join('、')}）和 depth（数字，仅 depth_ 开头的位置用）；没写就用用户设置的默认值。`;
+
+/* ---- 备忘录（v2.3.4） ---- */
+
+const MEMO_NAME_MAX = 60;
+const MEMO_TEXT_MAX = 30000;
+const MEMO_COUNT_MAX = 100;
+const MEMO_RESIDENT_WARN = 3000; // 常驻内容超过这个字数就提醒
+
+function getMemos() {
+    const s = getSettings();
+    if (!Array.isArray(s.memos)) s.memos = [];
+    return s.memos;
+}
+
+const memoAsst = (c) => (c?.assistant === 'sub' ? 'sub' : 'main');
+const memoSrcName = (x) => (x === 'sub' ? '副助手' : x === 'main' ? '主助手' : '你');
+
+// 这个助手看得到的备忘录：共用模式全部可见；分开模式只看自己写的和标了“共用”的
+function memosFor(asst) {
+    const shared = getSettings().memoShared !== false;
+    return getMemos().filter((f) => shared || f.shared || f.source === asst);
+}
+
+function extractMemoOps(text) {
+    const t = String(text ?? '').replace(/<think>[\s\S]*?<\/think>/gi, '');
+    const ops = [];
+    let error = '';
+    for (const m of t.matchAll(/```memo\s*([\s\S]*?)```/gi)) {
+        try {
+            let d = JSON.parse(m[1].trim());
+            if (!Array.isArray(d)) d = [d];
+            for (const o of d) if (o && typeof o === 'object') ops.push(o);
+        } catch {
+            error = '备忘录代码块的 JSON 格式有误';
+        }
+    }
+    return { ops, error };
+}
+
+// 执行模型回复里的备忘录操作（写入、追加、删除直接生效；读取返回内容让上层再发给模型）
+function chatApplyMemo(c, text) {
+    const s = getSettings();
+    if (!s.chatMemoOn) return { notes: [], reads: [] };
+    const { ops, error } = extractMemoOps(text);
+    const asst = memoAsst(c);
+    const notes = [];
+    const reads = [];
+    let changed = false;
+    if (error) notes.push(`⚠ ${error}`);
+    for (const o of ops) {
+        const op = String(o.op ?? '').toLowerCase();
+        const name = String(o.name ?? '').trim().slice(0, MEMO_NAME_MAX);
+        if (!name) {
+            notes.push('⚠ 有一条备忘录操作没写名称，已忽略');
+            continue;
+        }
+        const all = getMemos();
+        const hit = all.find((f) => f.name.toLowerCase() === name.toLowerCase());
+        const visible = !!hit && memosFor(asst).includes(hit);
+        if (op === 'read') {
+            reads.push(visible ? { name: hit.name, text: hit.content } : { name, missing: true });
+            continue;
+        }
+        if (op === 'delete') {
+            if (!visible) {
+                notes.push(`⚠ 没有备忘录「${name}」`);
+                continue;
+            }
+            all.splice(all.indexOf(hit), 1);
+            changed = true;
+            notes.push(`删除「${hit.name}」`);
+            continue;
+        }
+        if (op === 'write' || op === 'append') {
+            const content = String(o.content ?? '');
+            if (!content.trim()) {
+                notes.push(`⚠ 「${name}」没有内容，已忽略`);
+                continue;
+            }
+            if (hit && !visible) {
+                notes.push(`⚠ 「${name}」是另一边的备忘录，换个名字`);
+                continue;
+            }
+            const base = hit && op === 'append' ? `${hit.content}\n${content}` : content;
+            if (base.length > MEMO_TEXT_MAX) {
+                notes.push(`⚠ 「${name}」超过 ${MEMO_TEXT_MAX} 字，已忽略`);
+                continue;
+            }
+            const now = Date.now();
+            const summary = typeof o.summary === 'string' ? o.summary.trim().slice(0, 120) : null;
+            if (hit) {
+                hit.prev = hit.content;
+                hit.content = base;
+                hit.updatedAt = now;
+                hit.updatedBy = asst;
+                if (typeof o.resident === 'boolean') hit.resident = o.resident;
+                if (summary !== null) hit.summary = summary;
+                notes.push(`${op === 'append' ? '追加' : '改写'}「${hit.name}」`);
+            } else {
+                if (all.length >= MEMO_COUNT_MAX) {
+                    notes.push(`⚠ 备忘录已满（${MEMO_COUNT_MAX} 个），没有新建「${name}」`);
+                    continue;
+                }
+                all.push({ id: newPresetId(), name, content: base, resident: o.resident === true, summary: summary || '', source: asst, shared: false, prev: '', updatedAt: now, updatedBy: asst });
+                notes.push(`新建「${name}」`);
+            }
+            changed = true;
+            continue;
+        }
+        notes.push(`⚠ 不认识的备忘录操作：${op || '（空）'}`);
+    }
+    if (changed) saveSettings();
+    return { notes, reads };
+}
+
+// 发给模型的备忘录部分：用法说明 + 便签 + 常驻全文 + 按需目录
+function chatMemoBlock(c) {
+    const s = getSettings();
+    if (!s.chatMemoOn) return '';
+    const files = memosFor(memoAsst(c));
+    const parts = [String(s.chatMemoPrompt || '').trim()];
+    const notes = String(s.memoNotes || '').trim();
+    if (notes) parts.push(`【用户便签（只读）】\n${notes}`);
+    const res = files.filter((f) => f.resident);
+    if (res.length) parts.push(`【常驻备忘录】\n${res.map((f) => `## ${f.name}\n${f.content}`).join('\n\n')}`);
+    const od = files.filter((f) => !f.resident);
+    if (od.length) parts.push(`【按需备忘录目录（要看全文先 read）】\n${od.map((f) => `- ${f.name}${f.summary ? `：${f.summary}` : ''}（${f.content.length} 字）`).join('\n')}`);
+    return parts.filter(Boolean).join('\n\n');
+}
+
 const chatSysText = (block, c) =>
-    [getSettings().chatSystemPrompt, getSettings().chatProposalPrompt, c?.summary ? `【此前聊天的摘要（较早的内容已压缩成它）】\n${c.summary}` : '', block]
+    [c?.assistant === 'sub' ? getSettings().chatSystemPromptSub : getSettings().chatSystemPrompt, getSettings().chatProposalPrompt, chatPosHint(), chatMemoBlock(c), c?.summary ? `【此前聊天的摘要（较早的内容已压缩成它）】\n${c.summary}` : '', block]
         .map((x) => String(x || '').trim())
         .filter(Boolean)
         .join('\n\n');
 
 // 从模型回复里找出 JSON 代码块里的条目提议。没有提议返回 null；像是提议但解析不了返回 { error }
 function extractChatProposal(text) {
-    const t = String(text ?? '').replace(/<think>[\s\S]*?<\/think>/gi, '');
+    const t = String(text ?? '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```memo[\s\S]*?```/gi, '');
     const blocks = [...t.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map((m) => m[1].trim());
     if (!blocks.length && /"content"/.test(t) && /"action"/.test(t)) {
         const a = t.indexOf('[');
@@ -4240,7 +4864,10 @@ function extractChatProposal(text) {
             let keys = it.keys ?? it.triggers ?? [];
             if (typeof keys === 'string') keys = keys.split(/[,，、;；\n]/);
             keys = Array.isArray(keys) ? keys.map((k) => String(k).trim()).filter(Boolean) : [];
-            items.push({ book: String(it.book ?? it.worldbook ?? '').trim(), action, uid, title, type, keys, content });
+            const posKey = String(it.position ?? '').trim();
+            const pos = CHAT_ENTRY_POSITIONS.some(([k]) => k === posKey) ? posKey : '';
+            const dRaw = it.depth === '' || it.depth == null ? NaN : Number(it.depth);
+            items.push({ book: String(it.book ?? it.worldbook ?? '').trim(), action, uid, title, type, keys, content, pos, depth: Number.isFinite(dRaw) ? dRaw : null });
         }
     }
     if (items.length) return { items, warnings };
@@ -4282,6 +4909,14 @@ function makeProposalCard(it, index, names, getEntries, ensure, onChange) {
     keysInput.type = 'text';
     keysInput.value = it.keys.join('、');
     const keysField = mkField('触发词（用顿号或逗号分隔）', keysInput);
+    const cfgNow = getSettings();
+    const posSel = mkSelect(CHAT_ENTRY_POSITIONS, it.pos || cfgNow.chatEntryPos);
+    const depthInput = cEl('input', 'text_pole');
+    depthInput.type = 'number';
+    depthInput.step = '1';
+    depthInput.value = String(it.depth ?? cfgNow.chatEntryDepth);
+    const posField = mkField('位置（新建时用）', posSel);
+    const depthField = mkField('深度（@D 位置用）', depthInput);
     const contentTa = cEl('textarea', 'text_pole');
     contentTa.rows = 8;
     contentTa.value = it.content;
@@ -4299,6 +4934,12 @@ function makeProposalCard(it, index, names, getEntries, ensure, onChange) {
         const e = v.startsWith('u') ? getEntries(bookSel.value).find((x) => x.uid === Number(v.slice(1))) : null;
         orig.style.display = e ? '' : 'none';
         ot.textContent = e ? String(e.content ?? '') : '';
+        syncPos();
+    };
+    const syncPos = () => {
+        const show = !getSettings().chatEntryFixed && actionSel.value === 'create';
+        posField.style.display = show ? '' : 'none';
+        depthField.style.display = show && posSel.value.startsWith('depth_') ? '' : 'none';
     };
     const syncType = () => {
         keysField.style.display = typeSel.value === 'green' ? '' : 'none';
@@ -4317,11 +4958,12 @@ function makeProposalCard(it, index, names, getEntries, ensure, onChange) {
         onChange();
     });
     typeSel.addEventListener('change', syncType);
+    posSel.addEventListener('change', syncPos);
     rebuildActions(it.action === 'update' ? `u${it.uid}` : 'create');
     syncType();
 
-    card.append(head, mkField('世界书', bookSel), mkField('动作', actionSel), mkField('标题', titleInput), mkField('类型', typeSel), keysField, mkField('内容', contentTa), orig);
-    return { card, cb, bookSel, actionSel, titleInput, typeSel, keysInput, contentTa };
+    card.append(head, mkField('世界书', bookSel), mkField('动作', actionSel), mkField('标题', titleInput), mkField('类型', typeSel), keysField, posField, depthField, mkField('内容', contentTa), orig);
+    return { card, cb, bookSel, actionSel, titleInput, typeSel, keysInput, contentTa, posSel, depthInput };
 }
 
 // 审阅窗口：返回 { items, templates: { 书名: 模板 uid | null } }，放弃返回 null
@@ -4358,7 +5000,6 @@ async function reviewChatProposal({ res, init = {} }) {
     });
     const unset = items.filter((i) => !i.book).length;
     if (unset) warnings.push(`有 ${unset} 条没有指定世界书，请在卡片里选择`);
-    const preset = getActivePreset();
 
     return await new Promise((resolve) => {
         const overlay = cEl('div', 'shelper-overlay');
@@ -4369,28 +5010,9 @@ async function reviewChatProposal({ res, init = {} }) {
         body.appendChild(
             cEl('div', 'shelper-modal-msg', '每张卡片都可以直接修改（包括换世界书、改成更新哪个条目）；取消勾选「写入这条」就不会写入。' + (warnings.length ? `\n\n注意：\n${warnings.map((w) => `· ${w}`).join('\n')}` : '')),
         );
-        const tplChoice = new Map(Object.entries(init.templates || {}).map(([b, u]) => [b, u == null ? '' : String(u)]));
-        const tplBox = cEl('div', 'shelper-modal-field');
         const cards = [];
-        const renderTpl = () => {
-            tplBox.replaceChildren();
-            const booksWithCreate = [...new Set(cards.filter((c) => c.cb.checked && c.actionSel.value === 'create' && c.bookSel.value).map((c) => c.bookSel.value))];
-            if (!booksWithCreate.length) return;
-            tplBox.appendChild(cEl('div', 'shelper-modal-label', '新建条目的模板（除标题、内容、触发词、蓝绿灯外，其余设置沿用它；各书分别选）'));
-            for (const book of booksWithCreate) {
-                const entries = getEntries(book);
-                let value = tplChoice.get(book);
-                if (value === undefined) value = preset?.targetBook === book && preset.templateUid != null ? String(preset.templateUid) : '';
-                if (value && !entries.some((e) => String(e.uid) === value)) value = '';
-                const sel = mkSelect([['', '（不用模板，用内置默认）'], ...entries.map((e) => [String(e.uid), `${entryTitle(e)}（${lightLabel(e)}）`])], value);
-                tplChoice.set(book, value);
-                sel.addEventListener('change', () => tplChoice.set(book, sel.value));
-                tplBox.appendChild(mkField(`「${book}」`, sel));
-            }
-        };
-        items.forEach((it, i) => cards.push(makeProposalCard(it, i, names, getEntries, ensure, renderTpl)));
+        items.forEach((it, i) => cards.push(makeProposalCard(it, i, names, getEntries, ensure, () => {})));
         cards.forEach((c) => body.appendChild(c.card));
-        renderTpl();
 
         const foot = cEl('div', 'shelper-card-foot');
         const bar = cEl('div', 'shelper-modal-buttons');
@@ -4413,6 +5035,8 @@ async function reviewChatProposal({ res, init = {} }) {
                     type,
                     keys: type === 'green' ? splitKeys(c.keysInput.value) : [],
                     content: c.contentTa.value.trim(),
+                    pos: c.posSel.value,
+                    depth: Number.isFinite(parseInt(c.depthInput.value, 10)) ? parseInt(c.depthInput.value, 10) : null,
                 };
                 const n = `第 ${i + 1} 条`;
                 if (!item.book) return toastr.warning(`${n}还没选世界书`, '总结助手');
@@ -4427,12 +5051,7 @@ async function reviewChatProposal({ res, init = {} }) {
                 out.push(item);
             }
             if (!out.length) return toastr.warning('没有要写入的条目（全部被取消了）', '总结助手');
-            const templates = {};
-            for (const book of new Set(out.filter((x) => x.action === 'create').map((x) => x.book))) {
-                const v = tplChoice.get(book);
-                templates[book] = v ? Number(v) : null;
-            }
-            finish({ items: out, templates });
+            finish({ items: out });
         };
         const ok = makeToolBtn('确认并写入', confirm);
         ok.classList.add('shelper-primary');
@@ -4451,7 +5070,7 @@ async function reviewChatProposal({ res, init = {} }) {
                 if (r.id === 'drop') finish(null);
             }),
         );
-        foot.append(tplBox, bar);
+        foot.append(bar);
         box.append(body, foot);
         overlay.appendChild(box);
         document.body.appendChild(overlay);
@@ -4474,7 +5093,8 @@ async function commitChatProposal(rv) {
             if (!byBook.has(it.book)) byBook.set(it.book, []);
             byBook.get(it.book).push(it);
         }
-        const startOrder = Number.isFinite(preset?.startOrder) ? preset.startOrder : 100;
+        const cfg = getSettings();
+        const startOrder = Number.isFinite(cfg.nextOrder) ? cfg.nextOrder : DEFAULTS.nextOrder;
         let n = 0;
         const plan = [];
         for (const [book, list] of byBook) {
@@ -4484,13 +5104,7 @@ async function commitChatProposal(rv) {
                 if (!before.some((e) => e.uid === uid)) throw new Error(`要更新的条目 #${uid} 在「${book}」里已不存在`);
             }
             const creates = list.filter((x) => x.action === 'create');
-            let tpl = null;
-            const tu = rv.templates?.[book];
-            if (creates.length && tu != null) {
-                tpl = before.find((e) => e.uid === tu);
-                if (!tpl) throw new Error(`「${book}」的模板条目已不存在，请在审阅窗口重新选择`);
-            }
-            const newEntries = creates.map((it) => buildNewEntry(it, tpl, startOrder + n++));
+            const newEntries = creates.map((it) => buildChatEntry(it, startOrder + n++));
             plan.push({ book, before, updates, creates, newEntries });
         }
 
@@ -4508,10 +5122,11 @@ async function commitChatProposal(rv) {
         }
 
         // 4) 收尾
-        if (preset && n) {
-            preset.startOrder = startOrder + n;
+        if (n) {
+            cfg.nextOrder = startOrder + n;
             saveSettings();
-            renderL2();
+            $('#shelper_order').val(cfg.nextOrder);
+            $('#shelper_entry_order').val(cfg.nextOrder);
         }
         for (const p of plan) chatBookCache.delete(p.book);
         const lines = plan.map((p) => {
@@ -4597,7 +5212,7 @@ async function runChatProposal(m, prop) {
 }
 
 function chatOpenProposal(m) {
-    if (chatBusy) return chatBusyHint();
+    if (chatIsBusy()) return chatBusyHint();
     const prop = extractChatProposal(m.content);
     if (!prop || prop.error) return toastr.warning('这条回复里没有可用的提议', '总结助手');
     return runChatProposal(m, prop);
@@ -4629,8 +5244,19 @@ function getChatApi() {
     return fillApiCfg(s.chatApi);
 }
 
-function chatCfg() {
-    return apiCfgRuntime(getChatApi(), '聊天用的 API ');
+function getChatApiSub() {
+    const s = getSettings();
+    if (!s.chatApiSub || typeof s.chatApiSub !== 'object') s.chatApiSub = { mode: 'same' };
+    return fillApiCfg(s.chatApiSub);
+}
+
+// 这个聊天用哪套 API：副助手的聊天用副助手的，选了“跟随主助手”或是主助手聊天就用主助手的
+function chatCfg(c = chatCur) {
+    if (c?.assistant === 'sub') {
+        const sub = getChatApiSub();
+        if (sub.mode !== 'same') return apiCfgRuntime(sub, '副助手的 API ');
+    }
+    return apiCfgRuntime(getChatApi(), '主助手的 API ');
 }
 
 // 摘要用的 API 设置：same 同聊天 | current 当前连接 | profile 连接配置 | manual 手动填写
@@ -4644,7 +5270,7 @@ function getChatSum() {
 }
 
 // 转成 callMessages 能用的配置
-function chatSumCfg() {
+function chatSumCfg(c = chatCur) {
     const u = getChatSum();
     const maxTokens = Number.isFinite(u.maxTokens) && u.maxTokens > 0 ? u.maxTokens : CHAT_SUM_DEFAULTS.maxTokens;
     if (u.mode === 'current') return { apiMode: 'current', apiMaxTokens: maxTokens };
@@ -4655,7 +5281,8 @@ function chatSumCfg() {
     if (u.mode === 'manual') {
         return { apiMode: 'custom', apiProfileId: '', apiUrl: u.url, apiKey: u.key, apiSource: u.source, apiModel: u.model, apiMaxTokens: maxTokens };
     }
-    return chatCfg();
+    if (u.mode === 'sub') return chatCfg({ assistant: 'sub' });
+    return chatCfg(c);
 }
 
 const chatActiveMsgs = (c) => c.messages.filter((m) => !m.inSummary);
@@ -4665,7 +5292,7 @@ async function chatCountTokens(c) {
     const count = SillyTavern.getContext().getTokenCountAsync;
     const block = await buildBooksBlock(c, { quiet: true });
     const sysP = chatSysText('', c);
-    const total = await count([sysP, block, ...chatActiveMsgs(c).map((m) => m.content)].filter(Boolean).join('\n'));
+    const total = await count([sysP, block, ...chatActiveMsgs(c).map(chatMsgText)].filter(Boolean).join('\n'));
     const bookTok = block ? await count(block) : 0;
     return { total, bookTok };
 }
@@ -4681,9 +5308,9 @@ function chatCompressRange(c) {
 
 // 生成摘要（把此前的摘要一起合并）；用户点停止返回 null，失败抛错
 async function chatSummarize(c, msgs, ac, id) {
-    const transcript = msgs.map((m) => `${m.role === 'user' ? '用户' : '模型'}：${m.content}`).join('\n\n');
+    const transcript = msgs.map((m) => `${m.role === 'user' ? '用户' : '模型'}：${chatMsgText(m)}`).join('\n\n');
     const user = (c.summary ? `【此前的摘要，需要合并进新摘要】\n${c.summary}\n\n` : '') + `【需要摘要的聊天】\n${transcript}`;
-    const out = String((await callMessages([{ role: 'system', content: String(getSettings().chatSumPrompt || DEFAULT_CHAT_SUM_PROMPT) }, { role: 'user', content: user }], id, ac.signal, chatSumCfg())) ?? '').trim();
+    const out = String((await callMessages([{ role: 'system', content: String(getSettings().chatSumPrompt || DEFAULT_CHAT_SUM_PROMPT) }, { role: 'user', content: user }], id, ac.signal, chatSumCfg(c))) ?? '').trim();
     if (ac.signal.aborted) return null;
     if (!out) throw new Error('模型返回了空内容');
     return out;
@@ -4746,26 +5373,24 @@ async function chatRunCompress(c, msgs, opts) {
 }
 
 // 在忙碌状态下执行（界面显示“生成中”、可点停止）
-async function withChatBusy(label, fn) {
-    if (chatBusy) return null;
-    chatBusy = true;
-    chatBusyLabel = label;
-    chatGenId = `shelper_chat_${Date.now()}`;
-    const ac = new AbortController();
-    chatAbort = ac;
-    renderChat();
+async function withChatBusy(c, label, fn) {
+    if (!c || chatIsBusy(c)) return null;
+    const run = { label, start: Date.now(), ac: new AbortController(), id: `shelper_chat_${Date.now()}_${c.id}` };
+    chatRuns.set(c.id, run);
+    refreshChatView(c);
+    chatBusyTick();
+    let ok = false;
     try {
-        return await fn(ac, chatGenId);
+        const r = await fn(run.ac, run.id);
+        ok = true;
+        return r;
     } catch (err) {
         console.error('[总结助手] 聊天操作失败', err);
         toastr.error(`操作失败：${err?.message || err}`, '总结助手');
         return null;
     } finally {
-        chatBusy = false;
-        chatAbort = null;
-        chatBusyLabel = '';
-        renderChat('bottom');
-        scheduleChatTokens();
+        chatRuns.delete(c.id);
+        chatDone(c, ok);
     }
 }
 
@@ -4786,10 +5411,17 @@ async function chatEnsureRoom(c, ac, id) {
         toastr.warning(`${head}，可以点下方的「压缩」手动压缩`, '总结助手');
         return true;
     }
-    chatBusyLabel = '正在压缩较早的聊天…';
-    renderChat('bottom');
+    const run = chatRunOf(c);
+    if (run) {
+        run.label = '正在压缩较早的聊天…';
+        run.start = Date.now();
+    }
+    refreshChatView(c, 'bottom');
     const r = await chatRunCompress(c, range, { heading: `压缩较早的聊天 · ${head}`, allowSkip: true, ac, id });
-    chatBusyLabel = '';
+    if (run) {
+        run.label = '';
+        run.start = Date.now();
+    }
     if (r.status === 'ok') {
         const after = await chatCountTokens(c);
         if (after.total > limit) toastr.warning(`压缩后仍约 ${after.total} token，超过上限 ${limit}，主要是世界书占的（约 ${after.bookTok}）`, '总结助手');
@@ -4798,26 +5430,25 @@ async function chatEnsureRoom(c, ac, id) {
 }
 
 async function chatManualCompress() {
-    if (chatBusy) return chatBusyHint();
+    if (chatIsBusy()) return chatBusyHint();
     const c = chatCur;
     const range = chatCompressRange(c);
     if (!range.length) {
         const keep = Math.max(0, Math.floor(Number(getSettings().chatKeepLast)) || 0);
         return toastr.info(`没有可压缩的较早聊天（至少保留最近 ${keep} 条，可在设置里调）`, '总结助手');
     }
-    await withChatBusy('正在压缩较早的聊天…', (ac, id) => chatRunCompress(c, range, { heading: '压缩较早的聊天', allowSkip: false, ac, id }));
+    await withChatBusy(c, '正在压缩较早的聊天…', (ac, id) => chatRunCompress(c, range, { heading: '压缩较早的聊天', allowSkip: false, ac, id }));
 }
 
 // 新建聊天时带摘要：把这场聊天（含已有摘要）整理成摘要。返回摘要文字，取消返回 null
 async function chatSummarizeWhole(old) {
     const msgs = chatActiveMsgs(old);
     if (!msgs.length) return old.summary || '';
-    const r = await withChatBusy('正在整理这场聊天的摘要…', (ac, id) => chatMakeSummary(old, msgs, { heading: '带到新聊天的摘要', allowSkip: false, ac, id }));
+    const r = await withChatBusy(old, '正在整理这场聊天的摘要…', (ac, id) => chatMakeSummary(old, msgs, { heading: '带到新聊天的摘要', allowSkip: false, ac, id }));
     return r && r.status === 'ok' ? r.text : null;
 }
 
 async function chatNewChat() {
-    if (chatBusy) return chatBusyHint();
     const old = chatCur;
     if (!old.messages.length && !old.summary) return toastr.info('当前已经是新聊天', '总结助手');
     const r = await openModal({
@@ -4830,7 +5461,7 @@ async function chatNewChat() {
         ],
         escapeId: 'cancel',
     });
-    if (r.id === 'cancel' || chatBusy || chatCur !== old) return;
+    if (r.id === 'cancel' || chatCur !== old || chatIsBusy(old)) return;
     let summary = '';
     if (r.id === 'carry') {
         const text = await chatSummarizeWhole(old);
@@ -4851,7 +5482,7 @@ function makeSummaryCard(c) {
     const acts = cEl('div', 'shelper-msg-acts');
     acts.append(
         cBtn('编辑', async () => {
-            if (chatBusy) return chatBusyHint();
+            if (chatIsBusy()) return chatBusyHint();
             const r = await openModal({
                 heading: '编辑摘要',
                 fields: [{ key: 'text', label: '摘要', type: 'textarea', value: c.summary, rows: 14, grow: true }],
@@ -4867,7 +5498,7 @@ function makeSummaryCard(c) {
             scheduleChatTokens();
         }),
         cBtn(n ? '撤销压缩' : '删除摘要', async () => {
-            if (chatBusy) return chatBusyHint();
+            if (chatIsBusy()) return chatBusyHint();
             const r = await openModal({
                 heading: n ? '撤销压缩？' : '删除摘要？',
                 message: n ? `摘要会被删除，被压缩的 ${n} 条消息重新发给模型。` : '摘要会被删除。',
